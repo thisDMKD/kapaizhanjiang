@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>卡牌战将 · 3D</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="game"></div>
+
+      <header id="hud-top" aria-label="战况">
+        <button id="btn-home" type="button" class="home-exit-btn hidden" title="返回主菜单" aria-label="返回主菜单">
+          <span class="home-exit-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+              <path d="M4 11.5L12 4l8 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M7 10.5V19h10v-8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <span class="home-exit-copy">
+            <span class="hud-label">返回</span>
+            <strong>菜单</strong>
+          </span>
+        </button>
+
+        <div class="hud-chip hud-chip-gold">
+          <span class="hud-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" />
+              <path d="M12 7.5v9M9.5 10.2c.6-1 1.5-1.5 2.5-1.5s2 .6 2.5 1.5M9.5 13.8c.6 1 1.5 1.5 2.5 1.5s2-.6 2.5-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </span>
+          <div class="hud-chip-body">
+            <span class="hud-label">金币</span>
+            <strong id="hud-gold">20</strong>
+          </div>
+        </div>
+
+        <div class="hud-chip hud-chip-wave">
+          <span class="hud-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+              <path d="M4 17l5-9 3.5 5.5L16 7l4 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <div class="hud-chip-body">
+            <span class="hud-label">波次</span>
+            <strong id="hud-wave">1</strong>
+          </div>
+        </div>
+
+        <div class="hud-chip hud-chip-phase">
+          <span class="hud-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+              <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.8" />
+              <path d="M12 8v4.5l2.5 1.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <div class="hud-chip-body">
+            <span class="hud-label" id="hud-mode">军团</span>
+            <strong id="hud-phase">准备</strong>
+          </div>
+          <span id="hud-countdown" class="hud-countdown hidden"></span>
+        </div>
+
+        <div class="hud-chip hud-chip-crystal">
+          <span class="hud-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+              <path d="M12 3l7 6.5L12 21 5 9.5 12 3z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+              <path d="M5 9.5h14M12 3l-2.2 6.5L12 21l2.2-11.5L12 3z" stroke="currentColor" stroke-width="1.2" opacity="0.55" />
+            </svg>
+          </span>
+          <div class="hud-crystal-body">
+            <div class="hud-crystal-top">
+              <span class="hud-label">水晶</span>
+              <strong id="hud-crystal">500/500</strong>
+            </div>
+            <div class="hud-crystal-track" aria-hidden="true">
+              <div id="hud-crystal-fill" class="hud-crystal-fill"></div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <button id="btn-shop" type="button" class="corner-btn corner-tr">商店 (N)</button>
+
+      <div id="home-confirm" class="home-confirm hidden" aria-hidden="true">
+        <div class="home-confirm-backdrop" id="home-confirm-backdrop"></div>
+        <div class="home-confirm-panel" role="dialog" aria-labelledby="home-confirm-title">
+          <h2 id="home-confirm-title">返回主菜单？</h2>
+          <p class="home-confirm-desc">将结束本局进度，无法恢复。</p>
+          <div class="home-confirm-actions">
+            <button type="button" id="btn-home-cancel" class="home-confirm-stay">继续游戏</button>
+            <button type="button" id="btn-home-ok" class="home-confirm-leave">结束并返回</button>
+          </div>
+        </div>
+      </div>
+
+      <footer id="action-bar">
+        <div class="btns btns-left">
+          <div class="backpack-btn-wrap">
+            <button id="btn-backpack" type="button" class="hud-btn hud-backpack">
+              背包 (B)
+              <span id="backpack-count" class="badge">0</span>
+            </button>
+            <div id="backpack-empty-tip" class="bubble-tip hidden" role="status">没有卡牌</div>
+          </div>
+        </div>
+        <div id="loadout-bar" class="loadout-bar" aria-label="编队">
+          <div id="loadout-list" class="hand-fan"></div>
+        </div>
+        <div class="btns btns-right">
+          <button id="btn-mute" type="button" hidden>音效:关</button>
+          <button id="btn-fight" type="button">开战 (空格)</button>
+          <button id="btn-restart" type="button">再来一局</button>
+        </div>
+      </footer>
+
+      <div id="shop-modal" class="modal hidden" aria-hidden="true">
+        <div class="modal-backdrop" id="shop-backdrop"></div>
+        <div class="modal-panel shop-panel" role="dialog" aria-labelledby="shop-title">
+          <header class="shop-head">
+            <div class="shop-head-copy">
+              <h2 id="shop-title">商店</h2>
+              <p class="shop-sub" id="shop-hint">购入进仓库 · 背包内三合一升星</p>
+            </div>
+            <button id="btn-shop-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+          </header>
+          <div class="shop-layout">
+            <aside class="shop-aside">
+              <div class="shop-aside-label">兵种一览</div>
+              <div id="shop-list" class="shop-side-list"></div>
+            </aside>
+            <div class="shop-detail">
+              <div class="shop-preview-wrap shop-preview-lg">
+                <canvas id="shop-detail-canvas" class="shop-preview" aria-hidden="true"></canvas>
+              </div>
+              <div id="shop-detail-info" class="shop-detail-info">
+                <div class="shop-detail-title">
+                  <h3 id="shop-detail-name">—</h3>
+                  <span id="shop-detail-role" class="shop-role-tag">—</span>
+                </div>
+                <div id="shop-detail-meta" class="shop-stat-row"></div>
+                <p id="shop-detail-desc" class="shop-detail-desc"></p>
+              </div>
+              <div class="shop-buy-row">
+                <div class="qty-control" aria-label="购买数量">
+                  <button type="button" id="shop-qty-minus" class="qty-btn" aria-label="减少">−</button>
+                  <input id="shop-qty" type="number" min="1" max="99" value="1" />
+                  <button type="button" id="shop-qty-plus" class="qty-btn" aria-label="增加">+</button>
+                </div>
+                <button type="button" id="shop-buy-btn" class="shop-buy-btn">购买</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="fuse-overlay" class="fuse-overlay hidden" aria-hidden="true">
+        <div class="fuse-fx"></div>
+        <div class="fuse-stage"></div>
+      </div>
+
+      <!-- 背包配置台 -->
+      <div id="backpack-modal" class="modal hidden" aria-hidden="true">
+        <div class="modal-backdrop" id="backpack-backdrop"></div>
+        <div class="modal-panel backpack-panel" role="dialog" aria-labelledby="backpack-title">
+          <header class="modal-head">
+            <h2 id="backpack-title">背包配置</h2>
+            <button id="btn-backpack-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+          </header>
+          <p class="hint">仓库购入 → 加入编队 → 底部部署 · 右键合成升星</p>
+
+          <div class="cfg-columns">
+            <section class="cfg-section">
+              <h3 class="cfg-title">仓库 <span id="stash-count" class="cfg-count">0</span></h3>
+              <div id="stash-list" class="cfg-card-grid"></div>
+              <p id="stash-empty" class="cfg-empty">仓库为空，先去商店购买</p>
+            </section>
+            <section class="cfg-section">
+              <h3 class="cfg-title">编队 <span id="loadout-cfg-count" class="cfg-count">0/7</span></h3>
+              <div id="loadout-cfg-list" class="cfg-card-grid"></div>
+              <p id="loadout-cfg-empty" class="cfg-empty">编队为空，从仓库加入（手牌+上场合计最多 7）</p>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <div id="ctx-menu" class="ctx-menu hidden" role="menu">
+        <button type="button" data-action="fuse" role="menuitem" class="hidden">合成</button>
+        <button type="button" data-action="to-loadout" role="menuitem" class="hidden">加入编队</button>
+        <button type="button" data-action="to-stash" role="menuitem" class="hidden">移回仓库</button>
+        <button type="button" data-action="delete" role="menuitem">删除</button>
+      </div>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <div id="combat-intro" class="combat-intro hidden" aria-hidden="true" role="status" aria-live="assertive">
+        <div class="combat-intro-glow" aria-hidden="true"></div>
+        <div class="combat-intro-num" id="combat-intro-num">3</div>
+        <div class="combat-intro-label" id="combat-intro-label">即将开战</div>
+      </div>
+
+      <!-- 首页 / 模式选择 -->
+      <div id="home-screen" class="home-screen" aria-hidden="false">
+        <div class="home-bg" aria-hidden="true"></div>
+        <div class="home-content">
+          <p class="home-brand">卡牌战将</p>
+          <h1 class="home-title">选择作战方式</h1>
+          <p class="home-sub">组建军团自动开战，或化身枪兵亲自上阵</p>
+          <div class="home-modes">
+            <button type="button" class="home-mode-card" id="btn-mode-legion" data-mode="legion">
+              <span class="home-mode-tag">俯视</span>
+              <strong>军团模式</strong>
+              <small>商店购卡 · 编队部署 · 自动波次对战</small>
+            </button>
+            <button type="button" class="home-mode-card" id="btn-mode-gunner" data-mode="gunner">
+              <span class="home-mode-tag">FPS</span>
+              <strong>枪兵模式</strong>
+              <small>第一人称建造 · 数字键选兵 · 射击清波</small>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 胜负结算 -->
+      <div id="end-screen" class="end-screen hidden" aria-hidden="true">
+        <div class="end-bg" aria-hidden="true"></div>
+        <div class="end-content" role="dialog" aria-labelledby="end-title">
+          <p id="end-eyebrow" class="end-eyebrow">本局结束</p>
+          <h1 id="end-title" class="end-title">胜利</h1>
+          <p id="end-desc" class="end-desc">敌军全灭</p>
+          <div id="end-stats" class="end-stats" aria-label="结算数据"></div>
+          <button type="button" id="btn-end-home" class="end-cta">返回首页</button>
+        </div>
+      </div>
+
+      <!-- FPS 化身 HUD -->
+      <div id="fps-hud" class="fps-hud hidden" aria-hidden="true">
+        <div class="fps-crosshair" aria-hidden="true"></div>
+        <div class="fps-ammo">
+          <span id="fps-ammo-cur">15</span><span class="fps-ammo-sep">/</span><span class="fps-ammo-inf">∞</span>
+        </div>
+        <div id="fps-reload" class="fps-reload hidden">换弹中…</div>
+        <div class="fps-hp-wrap">
+          <div class="fps-hp-label">HP</div>
+          <div class="fps-hp-bar"><div id="fps-hp-fill" class="fps-hp-fill"></div></div>
+          <div id="fps-hp-text" class="fps-hp-text">0/0</div>
+        </div>
+        <div id="fps-build-bar" class="fps-build-bar hidden" aria-label="建造热键栏"></div>
+        <div id="fps-build-hint" class="fps-hint fps-build-hint hidden">
+          V 编组 · 1–9 选卡 · E 放置 · 回车开战 · 空格跳跃 · N 商店 · B 背包
+        </div>
+        <div id="fps-combat-hint" class="fps-hint">WASD 移动 · 空格跳跃 · 鼠标射击 · R 换弹</div>
+        <button id="btn-fps-exit" type="button" class="fps-exit-btn hidden" style="display:none" aria-hidden="true">退出化身</button>
+      </div>
+
+      <button id="btn-possess" type="button" class="corner-btn corner-possess hidden">继续枪兵</button>
+
+      <!-- 化身清波确认 -->
+      <div id="fps-clear-modal" class="fps-clear-modal hidden" aria-hidden="true">
+        <div class="fps-clear-panel" role="dialog" aria-labelledby="fps-clear-title">
+          <h2 id="fps-clear-title">本波胜利</h2>
+          <p id="fps-clear-desc" class="fps-clear-desc">敌军已清除，选择下一步</p>
+          <div class="fps-clear-actions">
+            <button type="button" id="btn-fps-next" class="fps-clear-btn primary">开始下一回合</button>
+            <button type="button" id="btn-fps-leave" class="fps-clear-btn">返回首页</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

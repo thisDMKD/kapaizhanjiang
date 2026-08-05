@@ -1,0 +1,43 @@
+{
+  "name": "kapaizhanshi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "卡牌选武将 · 波次自走棋（自用）",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "electron": "electron .",
+    "electron:dev": "concurrently -k \"vite\" \"wait-on http://localhost:5159 && electron .\"",
+    "pack": "npm run build && electron-builder --win portable"
+  },
+  "devDependencies": {
+    "@types/three": "^0.185.4",
+    "concurrently": "^9.1.2",
+    "electron": "^34.2.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "wait-on": "^8.0.2"
+  },
+  "build": {
+    "appId": "com.local.kapaizhanshi",
+    "productName": "卡牌战将",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ]
+    }
+  },
+  "dependencies": {
+    "three": "^0.185.0"
+  }
+}
