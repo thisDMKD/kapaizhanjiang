@@ -2,7 +2,9 @@
 
 自用 **3D 卡牌自走棋**：商店购卡 → 仓库/编队整备 → 棋盘部署 → 全自动波次对战，共 **35 波**。基于 **Vite + TypeScript + Three.js**，可在浏览器运行，也可用 **Electron** 打包成 Windows 便携桌面端。
 
-产品名：**卡牌战将** · 包名：`kapaizhanshi` · 版本：`0.1.0`
+产品名：**卡牌战将** · 包名：`kapaizhanshi` · 版本：`0.1.0` · 协议：[MIT](./LICENSE)
+
+> 协议覆盖本仓库中的自有源码与文档。`userapp/public/` 下的第三方 GLB 等资源可能另有版权，分发时请自行核对。
 
 ---
 
@@ -11,7 +13,7 @@
 | 项 | 说明 |
 | --- | --- |
 | 类型 | 单机、前端自包含的小游戏原型 |
-| 玩法核心 | 卡牌选兵 + 波次自走棋；可选第一人称「枪兵」体验 |
+| 玩法核心 | 卡牌选兵 + 防御塔 + 波次自走棋；可选第一人称「枪兵」体验 |
 | 目标平台 | Web（开发默认 `http://localhost:5159`）/ Electron 便携包 |
 | 后端 | `server/` 目前为空占位，**无联机、无服务端依赖** |
 | 文档 | `devdocument/` 记录设计决策与进度；`userapp/README.md` 为客户端快捷说明 |
@@ -22,18 +24,20 @@
 
 ```
 kapaizhanshi/
+├── LICENSE                   # MIT
 ├── README.md                 # 本文件：项目总览
 ├── userapp/                  # ★ 游戏客户端（唯一可运行部分）
 │   ├── electron/main.cjs     # Electron 主进程
 │   ├── public/               # 静态资源（GLB 模型等）
 │   │   ├── characters/       # 己方兵种人模
 │   │   ├── enemy/            # 敌军模型
+│   │   ├── turrets/          # 防御塔模型
 │   │   ├── fps/              # 第一人称枪械 / 子弹
 │   │   └── weapons/          # 武器模型资源（历史/预留）
 │   ├── src/
 │   │   ├── main.ts           # 入口，挂载 GameApp
 │   │   ├── styles.css        # HUD / 商店 / 背包等 UI
-│   │   ├── data/             # 卡牌、波次、敌军技能数值
+│   │   ├── data/             # 卡牌、防御塔、波次、技能数值
 │   │   ├── core/             # 游戏状态机与战斗逻辑
 │   │   ├── three/            # Three.js 场景、单位、FPS、特效
 │   │   ├── audio/            # Web Audio 程序化音效
@@ -49,7 +53,7 @@ kapaizhanshi/
 ## 技术栈
 
 - **构建**：Vite 6、TypeScript 5
-- **渲染**：Three.js（GLTF 角色、棋盘、弹道、粒子、CSS2D 等）
+- **渲染**：Three.js（GLTF 角色 / 防御塔、棋盘、弹道、粒子、CSS2D 等）
 - **桌面**：Electron 34 + electron-builder（Windows portable）
 - **音效**：浏览器 Web Audio API（`Sound.ts` 程序化生成，无外部音源依赖）
 
@@ -79,7 +83,7 @@ kapaizhanshi/
 ```
 主菜单选模式
     ↓
-准备阶段（商店 / 仓库 / 编队 / 布阵）
+准备阶段（商店 · 兵种/防御塔 / 仓库 / 编队 / 布阵）
     ↓
 开战（空格/回车）→ 战斗（军团全自动；枪兵可亲自射击）
     ↓
@@ -97,6 +101,7 @@ kapaizhanshi/
 - 初始金币：**20**
 - 每波胜利有金币奖励（波次表内配置，Boss 波更高）
 - **商店购入 → 仓库**；通过背包配置台在 **仓库 ↔ 编队** 之间调动
+- 商店分 **兵种 / 防御塔** 两栏（网格选卡，尽量一屏显示）
 - 编队名额上限：**7**（手牌 + 上场合计；临时枪兵化身不占名额）
 - 底部编队条仅在准备阶段显示，战斗中隐藏
 - 右键棋盘单位「删除」= 撤回编队（保留星级，不退金）
@@ -133,6 +138,31 @@ kapaizhanshi/
 
 ---
 
+## 防御塔（10）
+
+商店「防御塔」分类；购入进仓库后编队部署。规则要点：
+
+- **固定驻守**（不移动；瞄准时仅炮台旋转，底座不动）
+- **每波场上最多 1 座**（撤回后可换另一座）
+- 各塔有与名称对应的专属效果（参数见 `userapp/src/data/turretSkills.ts`）
+
+| ID | 名称 | 技能 | 效果摘要 |
+| --- | --- | --- | --- |
+| turret_emp | EMP 塔 | 电磁脉冲 | 命中后短暂麻痹 |
+| turret_flame | 喷火塔 | 持续灼烧 | 短距火焰 + 灼烧 DoT |
+| turret_gatling | 加特林塔 | 连发射击 | 高射速，偶发额外弹 |
+| turret_cannon | 加农塔 | 爆炸溅射 | 命中对周围溅射 |
+| turret_hive | 蜂巢塔 | 蜂群齐射 | 额外攻击附近敌军 |
+| turret_lightning | 闪电塔 | 连锁闪电 | 命中后弹跳连锁 |
+| turret_missile | 导弹塔 | 导弹爆破 | 慢速导弹 + 大范围爆炸 |
+| turret_plasma | 等离子塔 | 减速力场 | 命中后大幅减速 |
+| turret_railgun | 轨道炮塔 | 穿透射线 | 直线穿透路径敌军 |
+| turret_shield | 护盾塔 | 护盾脉冲 | 友军吸收护盾 + 可反击 |
+
+模型目录：`userapp/public/turrets/`。
+
+---
+
 ## 敌军与波次
 
 - **35 波**渐进难度；约每 5 波有一次较强 Boss 波；第 35 波为终局（终焉恶魔 + 进化巨龙等）
@@ -160,7 +190,7 @@ kapaizhanshi/
 
 | 操作 | 说明 |
 | --- | --- |
-| `N` / 商店按钮 | 打开商店（购入进仓库） |
+| `N` / 商店按钮 | 打开商店（兵种 / 防御塔） |
 | `B` / 背包按钮 | 打开背包配置台（仓库↔编队、合成） |
 | 点编队卡 + 点格子 | 部署；拖拽调整站位 |
 | 右键单位 | 删除（撤回编队）/ 合成等 |
@@ -189,16 +219,18 @@ kapaizhanshi/
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/data/gameData.ts` | 卡牌、敌军、波次、棋盘、水晶、FPS 常量 |
+| `src/data/gameData.ts` | 兵种、防御塔、敌军、波次、棋盘、水晶、FPS 常量 |
 | `src/data/enemySkills.ts` | 敌军技能解锁与强度 |
-| `src/core/GameState.ts` | 阶段机、商店、仓库/编队、战斗、水晶防守 |
-| `src/core/unitCollision.ts` | 单位碰撞与攻击触及 |
+| `src/data/turretSkills.ts` | 防御塔专属技能参数与文案 |
+| `src/core/GameState.ts` | 阶段机、商店、仓库/编队、战斗、塔技能、水晶防守 |
+| `src/core/unitCollision.ts` | 单位碰撞与攻击触及（防御塔固定） |
 | `src/core/projectileFlight.ts` | 弹道飞行时长 |
-| `src/three/GameApp.ts` | 主循环、输入、HUD、模式切换 |
-| `src/three/board.ts` | 棋盘网格 |
+| `src/three/GameApp.ts` | 主循环、输入、HUD、模式切换、商店 UI |
+| `src/three/board.ts` | 棋盘网格与场地光照材质 |
 | `src/three/UnitView.ts` / `unitFactory.ts` | 单位视图与工厂 |
 | `src/three/characterLoader.ts` | GLB 角色加载 |
-| `src/three/CombatFx.ts` | 击杀粒子、受击闪白等 |
+| `src/three/turretLoader.ts` | 防御塔加载（底座固定 / 炮台 yaw） |
+| `src/three/CombatFx.ts` | 击杀粒子、弹道、技能特效 |
 | `src/three/FpsController.ts` | 第一人称控制 |
 | `src/three/fpsViewmodelLoader.ts` | FPS 枪械 viewmodel |
 | `src/three/crystalZone.ts` | 水晶防守区场景 |
@@ -231,7 +263,8 @@ Electron 开发窗默认 **1280×800**，标题「卡牌战将」；打包 `appI
 
 - 战斗全自动；玩家主要决策在准备阶段的购买、合成与站位
 - 仓库与编队分离，编队条只在准备阶段出现
-- 表现以 Three.js 场景 + HUD 为主；角色优先 GLB，必要时可回退几何体
+- 防御塔作为补充火力：固定驻守、一波一座、技能差异化
+- 表现以 Three.js 场景 + HUD 为主；角色 / 塔优先 GLB
 - 当前为**自用原型**，不以联机或商业发行为目标；`server/` 预留扩展位
 
 更细的决策与勾选进度见 [`devdocument/README.md`](./devdocument/README.md)；客户端精简说明见 [`userapp/README.md`](./userapp/README.md)。
