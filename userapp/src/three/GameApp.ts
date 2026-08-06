@@ -2,7 +2,8 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { CSS2DObject, CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer.js'
 import { GameState, cellToWorld, type CombatEvent, type Phase, type BackpackCard, type PlayMode } from '../core/GameState'
-import { BOARD, getUnitDef, ROLE_LABEL, starLabel, statsAtStar, CRYSTAL_ZONE, CRYSTAL_DEF, MAX_LOADOUT } from '../data/gameData'
+import { BOARD, getUnitDef, isTurretDef, starLabel, statsAtStar, unitKindLabel, CRYSTAL_ZONE, CRYSTAL_DEF, MAX_LOADOUT } from '../data/gameData'
+import { TURRET_SKILL_BY_ID, TURRET_SKILL_DESC, TURRET_SKILL_LABEL } from '../data/turretSkills'
 import { sound } from '../audio/Sound'
 import { playFuseAnimation } from '../ui/FuseAnim'
 import { applyPlacementLayerFade, buildBoard } from './board'
@@ -102,6 +103,7 @@ export class GameApp {
   private ctxMode: 'board' | 'config' | null = null
   private selectedShopDefId: string | null = null
   private shopQty = 1
+  private shopCategory: 'heroes' | 'turrets' = 'heroes'
   private fusing = false
   private combatPreviewOpen = false
   private crystalRoot: THREE.Group | null = null
@@ -149,6 +151,9 @@ export class GameApp {
     shopQtyPlus: document.getElementById('shop-qty-plus')!,
     shopBuyBtn: document.getElementById('shop-buy-btn') as HTMLButtonElement,
     shopHint: document.getElementById('shop-hint')!,
+    shopAsideLabel: document.getElementById('shop-aside-label')!,
+    shopTabHeroes: document.getElementById('shop-tab-heroes')!,
+    shopTabTurrets: document.getElementById('shop-tab-turrets')!,
     loadoutBar: document.getElementById('loadout-bar')!,
     loadoutList: document.getElementById('loadout-list')!,
     backpackModal: document.getElementById('backpack-modal')!,
@@ -223,7 +228,9 @@ export class GameApp {
     this.renderer.setSize(w, h)
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
-    this.renderer.setClearColor(0x070b12)
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.35
+    this.renderer.setClearColor(0x152033)
     container.appendChild(this.renderer.domElement)
 
     this.labelRenderer = new CSS2DRenderer()
@@ -501,10 +508,11 @@ export class GameApp {
 
   /** 恢复原始光照与柱子；返回柱子网格供回合结束流光叠加 */
   private setupLights(): THREE.Mesh[] {
-    this.scene.fog = new THREE.Fog(0x070b12, 18, 40)
-    this.scene.add(new THREE.HemisphereLight(0xb1c5ff, 0x1a1f2e, 0.7))
+    this.scene.fog = new THREE.Fog(0x152033, 26, 52)
+    this.scene.add(new THREE.AmbientLight(0xb8c9e8, 0.38))
+    this.scene.add(new THREE.HemisphereLight(0xd4e4ff, 0x2a3348, 1.05))
 
-    const key = new THREE.DirectionalLight(0xfff1d6, 1.15)
+    const key = new THREE.DirectionalLight(0xfff4e0, 1.65)
     key.position.set(6, 14, 8)
     key.castShadow = true
     key.shadow.mapSize.set(2048, 2048)
@@ -514,16 +522,21 @@ export class GameApp {
     key.shadow.camera.right = 12
     key.shadow.camera.top = 12
     key.shadow.camera.bottom = -12
+    key.shadow.bias = -0.0002
     this.scene.add(key)
 
-    const fill = new THREE.DirectionalLight(0x6ea8ff, 0.35)
+    const fill = new THREE.DirectionalLight(0x9ec5ff, 0.62)
     fill.position.set(-8, 6, -4)
     this.scene.add(fill)
+
+    const rim = new THREE.DirectionalLight(0xa5f3fc, 0.28)
+    rim.position.set(0, 4, -10)
+    this.scene.add(rim)
 
     const pillars: THREE.Mesh[] = []
     for (let i = 0; i < 8; i++) {
       const h = 2 + Math.random() * 4
-      const mat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.1 })
+      const mat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.1 })
       mat.roughness = 0.85
       const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.4, h, 0.4), mat)
       const side = i < 4 ? -1 : 1
@@ -694,6 +707,8 @@ export class GameApp {
       this.setShopQty(Number(this.el.shopQty.value) || 1)
     })
     this.el.shopBuyBtn.addEventListener('click', () => this.buySelectedShop())
+    this.el.shopTabHeroes.addEventListener('click', () => this.setShopCategory('heroes'))
+    this.el.shopTabTurrets.addEventListener('click', () => this.setShopCategory('turrets'))
 
     this.el.ctxMenu.querySelector('[data-action="delete"]')!.addEventListener('click', () => {
       if (this.ctxMode === 'board' && this.ctxTargetUid) {
@@ -744,15 +759,37 @@ export class GameApp {
     if (this.state.phase !== 'shop') return
     this.fps.uiBlocking = true
     if (this.fpsMode && this.state.fpsBuilding) this.fps.unlockPointer()
-    this.el.shopHint.textContent = '购入进仓库 · 背包内三合一升星'
+    this.el.shopHint.textContent = '购入进仓库 · 防御塔每波仅可上场 1 座'
     this.state.refreshShopCatalog()
-    if (!this.selectedShopDefId && this.state.shop[0]) {
-      this.selectedShopDefId = this.state.shop[0].defId
-    }
+    this.ensureShopSelection()
     this.setShopQty(1)
     this.renderShopList()
     this.el.shopModal.classList.remove('hidden')
     this.el.shopModal.setAttribute('aria-hidden', 'false')
+  }
+
+  private setShopCategory(cat: 'heroes' | 'turrets') {
+    if (this.shopCategory === cat) return
+    this.shopCategory = cat
+    this.selectedShopDefId = null
+    this.ensureShopSelection()
+    this.setShopQty(1)
+    this.renderShopList()
+  }
+
+  private shopOffersForCategory() {
+    return this.state.shop.filter((offer) => {
+      const def = getUnitDef(offer.defId)
+      const turret = isTurretDef(def)
+      return this.shopCategory === 'turrets' ? turret : !turret
+    })
+  }
+
+  private ensureShopSelection() {
+    const offers = this.shopOffersForCategory()
+    if (!this.selectedShopDefId || !offers.some((o) => o.defId === this.selectedShopDefId)) {
+      this.selectedShopDefId = offers[0]?.defId ?? null
+    }
   }
 
   private closeShop(options?: { skipRelock?: boolean }) {
@@ -1866,11 +1903,15 @@ export class GameApp {
 
   private renderShopList() {
     this.el.shop.innerHTML = ''
-    if (!this.selectedShopDefId && this.state.shop[0]) {
-      this.selectedShopDefId = this.state.shop[0].defId
-    }
+    this.ensureShopSelection()
 
-    this.state.shop.forEach((offer) => {
+    this.el.shopTabHeroes.classList.toggle('active', this.shopCategory === 'heroes')
+    this.el.shopTabTurrets.classList.toggle('active', this.shopCategory === 'turrets')
+    this.el.shopAsideLabel.textContent =
+      this.shopCategory === 'turrets' ? '防御塔一览' : '兵种一览'
+
+    const offers = this.shopOffersForCategory()
+    offers.forEach((offer) => {
       const def = getUnitDef(offer.defId)
       const item = document.createElement('button')
       item.type = 'button'
@@ -1881,7 +1922,7 @@ export class GameApp {
         <span class="shape-dot" style="background:var(--accent)"></span>
         <span class="shop-side-copy">
           <strong>${def.name}</strong>
-          <small>${ROLE_LABEL[def.role]}</small>
+          <small>${unitKindLabel(def)}</small>
         </span>
         <span class="shop-side-cost">${def.cost}</span>
       `
@@ -1894,14 +1935,23 @@ export class GameApp {
 
   private renderShopDetail() {
     const defId = this.selectedShopDefId
-    if (!defId) return
+    if (!defId) {
+      this.el.shopDetailName.textContent = '—'
+      this.el.shopDetailRole.textContent = '—'
+      this.el.shopDetailMeta.innerHTML = ''
+      this.el.shopDetailDesc.textContent =
+        this.shopCategory === 'turrets' ? '选择一座防御塔查看详情' : '选择兵种查看详情'
+      this.shopPreview.clear()
+      this.updateShopBuyButton()
+      return
+    }
 
     const def = getUnitDef(defId)
     const accent = `#${def.color.toString(16).padStart(6, '0')}`
     this.el.shopDetailCanvas.parentElement?.style.setProperty('--accent', accent)
     this.shopPreview.resetCamera()
     this.el.shopDetailName.textContent = def.name
-    this.el.shopDetailRole.textContent = ROLE_LABEL[def.role]
+    this.el.shopDetailRole.textContent = unitKindLabel(def)
     this.el.shopDetailMeta.innerHTML = `
       <span class="shop-stat"><em>费用</em><b>${def.cost}</b></span>
       <span class="shop-stat"><em>生命</em><b>${def.maxHp}</b></span>
@@ -1912,9 +1962,19 @@ export class GameApp {
           ? `<span class="shop-stat"><em>治疗</em><b>${def.healAmount}</b></span>`
           : ''
       }
+      ${
+        isTurretDef(def)
+          ? `<span class="shop-stat"><em>机动</em><b>固定</b></span>`
+          : ''
+      }
     `
-    this.el.shopDetailDesc.textContent =
-      def.healAmount != null
+    this.el.shopDetailDesc.textContent = isTurretDef(def)
+      ? (() => {
+          const skill = TURRET_SKILL_BY_ID[def.id]
+          if (!skill) return '固定驻守自动开火 · 每波场上最多 1 座防御塔'
+          return `${TURRET_SKILL_LABEL[skill]}：${TURRET_SKILL_DESC[skill]} · 每波最多 1 座`
+        })()
+      : def.healAmount != null
         ? '治疗友军 · 购入后进入仓库，三张相同可升星'
         : '购入后进入仓库，三张相同可合成更高星'
     this.shopPreview.bind(this.el.shopDetailCanvas)
@@ -1938,7 +1998,7 @@ export class GameApp {
       <div class="poker-inner">
         <div class="poker-face poker-front">
           <div class="poker-top">
-            <span class="poker-role">${ROLE_LABEL[def.role]}</span>
+            <span class="poker-role">${unitKindLabel(def)}</span>
             ${badge}
           </div>
           <div class="poker-hero">

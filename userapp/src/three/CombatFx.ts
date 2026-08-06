@@ -269,6 +269,85 @@ export class CombatFx {
       this.scene.add(up)
       this.flashes.push({ mesh: up, life: 0.4, maxLife: 0.4 })
     }
+
+    // 防御塔：爆炸圈 / 射线 / 麻痹环
+    if (
+      skillId === 'turret_cannon' ||
+      skillId === 'turret_missile' ||
+      skillId === 'turret_emp' ||
+      skillId === 'turret_flame' ||
+      skillId === 'turret_plasma'
+    ) {
+      const boom = new THREE.Mesh(
+        new THREE.RingGeometry(0.35, skillId === 'turret_missile' ? 1.1 : 0.85, 28),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.85,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      )
+      boom.rotation.x = -Math.PI / 2
+      boom.position.set(x, 0.08, z)
+      this.scene.add(boom)
+      this.pulses.push({
+        mesh: boom,
+        life: 0.4,
+        maxLife: 0.4,
+        startScale: 0.55,
+        endScale: skillId === 'turret_missile' ? 3.2 : 2.2,
+      })
+    }
+    if (
+      (skillId === 'turret_lightning' || skillId === 'turret_railgun') &&
+      fromX != null &&
+      fromZ != null &&
+      toX != null &&
+      toZ != null
+    ) {
+      this.spawnBeam(fromX, fromZ, toX, toZ, color, skillId === 'turret_railgun' ? 0.09 : 0.05)
+    }
+    if (skillId === 'turret_shield') {
+      const dome = new THREE.Mesh(
+        new THREE.SphereGeometry(0.55, 16, 12),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.35,
+          depthWrite: false,
+        }),
+      )
+      dome.position.set(x, 0.7, z)
+      this.scene.add(dome)
+      this.flashes.push({ mesh: dome, life: 0.45, maxLife: 0.45 })
+    }
+  }
+
+  private spawnBeam(
+    fromX: number,
+    fromZ: number,
+    toX: number,
+    toZ: number,
+    color: number,
+    thickness = 0.06,
+  ) {
+    const dx = toX - fromX
+    const dz = toZ - fromZ
+    const len = Math.hypot(dx, dz) || 0.01
+    const mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(thickness, thickness, len),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+      }),
+    )
+    mesh.position.set((fromX + toX) / 2, 0.95, (fromZ + toZ) / 2)
+    mesh.lookAt(toX, 0.95, toZ)
+    this.scene.add(mesh)
+    this.flashes.push({ mesh, life: 0.18, maxLife: 0.18 })
   }
 
   /** 刀客刀锋：沿攻击方向的弧形斩击 */
@@ -363,6 +442,91 @@ export class CombatFx {
       const group = new THREE.Group()
       group.add(shaft, tip)
       mesh = group
+    } else if (style === 'flame') {
+      mesh = new THREE.Mesh(
+        new THREE.ConeGeometry(0.18, 0.55, 8),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.9,
+          depthWrite: false,
+        }),
+      )
+      mesh.rotation.x = Math.PI / 2
+      trail = new THREE.Mesh(
+        new THREE.SphereGeometry(0.28, 8, 6),
+        new THREE.MeshBasicMaterial({
+          color: 0xfdba74,
+          transparent: true,
+          opacity: 0.3,
+          depthWrite: false,
+        }),
+      )
+      this.scene.add(trail)
+    } else if (style === 'missile') {
+      const body = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.07, 0.09, 0.5, 8),
+        new THREE.MeshBasicMaterial({ color }),
+      )
+      body.rotation.x = Math.PI / 2
+      const tip = new THREE.Mesh(
+        new THREE.ConeGeometry(0.12, 0.22, 8),
+        new THREE.MeshBasicMaterial({ color: 0xfff7ed }),
+      )
+      tip.position.z = 0.32
+      tip.rotation.x = Math.PI / 2
+      const group = new THREE.Group()
+      group.add(body, tip)
+      mesh = group
+      trail = new THREE.Mesh(
+        new THREE.SphereGeometry(0.2, 8, 6),
+        new THREE.MeshBasicMaterial({
+          color: 0xfda4af,
+          transparent: true,
+          opacity: 0.35,
+          depthWrite: false,
+        }),
+      )
+      this.scene.add(trail)
+    } else if (style === 'beam' || style === 'emp') {
+      mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(0.08, 0.08, 0.55),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.95,
+          depthWrite: false,
+        }),
+      )
+      trail = new THREE.Mesh(
+        new THREE.SphereGeometry(0.16, 8, 6),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.4,
+          depthWrite: false,
+        }),
+      )
+      this.scene.add(trail)
+    } else if (style === 'plasma') {
+      mesh = new THREE.Mesh(
+        new THREE.TorusGeometry(0.12, 0.045, 8, 16),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.95,
+        }),
+      )
+      trail = new THREE.Mesh(
+        new THREE.SphereGeometry(0.2, 10, 8),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.28,
+          depthWrite: false,
+        }),
+      )
+      this.scene.add(trail)
     } else {
       mesh = new THREE.Mesh(
         new THREE.IcosahedronGeometry(0.16, 0),
@@ -514,9 +678,9 @@ export class CombatFx {
       p.t += dt / p.duration
       const t = Math.min(1, p.t)
       this.tmp.lerpVectors(p.from, p.to, t)
-      if (p.style === 'orb') {
-        this.tmp.y += Math.sin(t * Math.PI) * 0.55
-      } else if (p.style === 'arrow' || p.style === 'bolt') {
+      if (p.style === 'orb' || p.style === 'missile' || p.style === 'plasma') {
+        this.tmp.y += Math.sin(t * Math.PI) * (p.style === 'missile' ? 0.85 : 0.55)
+      } else if (p.style === 'arrow' || p.style === 'bolt' || p.style === 'flame') {
         this.tmp.y += Math.sin(t * Math.PI) * 0.25
       }
       p.mesh.position.copy(this.tmp)

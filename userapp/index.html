@@ -128,7 +128,15 @@
           </header>
           <div class="shop-layout">
             <aside class="shop-aside">
-              <div class="shop-aside-label">兵种一览</div>
+              <div class="shop-tabs" role="tablist" aria-label="商店分类">
+                <button type="button" class="shop-tab active" id="shop-tab-heroes" data-shop-cat="heroes">
+                  兵种
+                </button>
+                <button type="button" class="shop-tab" id="shop-tab-turrets" data-shop-cat="turrets">
+                  防御塔
+                </button>
+              </div>
+              <div class="shop-aside-label" id="shop-aside-label">兵种一览</div>
               <div id="shop-list" class="shop-side-list"></div>
             </aside>
             <div class="shop-detail">

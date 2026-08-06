@@ -1,9 +1,11 @@
 import * as THREE from 'three'
 import type { UnitDef } from '../data/gameData'
+import { isTurretDef } from '../data/gameData'
 import { createUnitRoot } from './unitFactory'
 import type { CharacterHandle } from './characterLoader'
+import type { TurretHandle } from './turretLoader'
 
-/** 商店右侧大预览：单位几何体 / 人模 */
+/** 商店右侧大预览：单位几何体 / 人模 / 防御塔 */
 export class ShopPreview {
   private renderer: THREE.WebGLRenderer
   private scene = new THREE.Scene()
@@ -12,8 +14,10 @@ export class ShopPreview {
   private ctx: CanvasRenderingContext2D | null = null
   private mesh: THREE.Group | null = null
   private character: CharacterHandle | null = null
+  private turret: TurretHandle | null = null
   private size = 200
   private loadToken = 0
+  private isTurret = false
 
   constructor() {
     this.renderer = new THREE.WebGLRenderer({
@@ -39,6 +43,8 @@ export class ShopPreview {
 
   clear() {
     this.character = null
+    this.turret = null
+    this.isTurret = false
     if (this.mesh) {
       this.scene.remove(this.mesh)
       this.mesh.traverse((obj) => {
@@ -61,20 +67,32 @@ export class ShopPreview {
   showUnit(def: UnitDef) {
     const token = ++this.loadToken
     this.clear()
-    const { root, whenCharacter } = createUnitRoot(def, 1.35)
+    const { root, whenCharacter, whenTurret } = createUnitRoot(def, 1.35)
     this.mesh = root
     this.mesh.rotation.y = Math.PI * 0.18
     this.scene.add(this.mesh)
+    this.isTurret = isTurretDef(def)
 
     if (def.model) {
-      this.camera.position.set(1.7, 1.55, 2.4)
-      this.camera.lookAt(0, 0.65, 0)
-      if (whenCharacter) {
-        void whenCharacter.then((handle) => {
-          if (token !== this.loadToken) return
-          this.character = handle
-          handle?.play('Idle_Gun', 0)
-        })
+      if (this.isTurret) {
+        this.camera.position.set(1.55, 1.05, 2.1)
+        this.camera.lookAt(0, 0.35, 0)
+        if (whenTurret) {
+          void whenTurret.then((handle) => {
+            if (token !== this.loadToken) return
+            this.turret = handle
+          })
+        }
+      } else {
+        this.camera.position.set(1.7, 1.55, 2.4)
+        this.camera.lookAt(0, 0.65, 0)
+        if (whenCharacter) {
+          void whenCharacter.then((handle) => {
+            if (token !== this.loadToken) return
+            this.character = handle
+            handle?.play('Idle_Gun', 0)
+          })
+        }
       }
     } else {
       this.resetCamera()
@@ -114,7 +132,13 @@ export class ShopPreview {
     }
 
     this.character?.update(dt)
-    this.mesh.rotation.y += dt * 0.9
+    this.turret?.update(dt)
+    if (this.isTurret && this.turret?.yawPivot) {
+      this.mesh.rotation.y = 0
+      this.turret.yawPivot.rotation.y += dt * 0.9
+    } else {
+      this.mesh.rotation.y += dt * 0.9
+    }
     this.renderer.render(this.scene, this.camera)
     this.ctx.clearRect(0, 0, w, h)
     this.ctx.drawImage(this.renderer.domElement, 0, 0, w, h)

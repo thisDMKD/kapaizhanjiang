@@ -1,4 +1,4 @@
-import { getUnitDef, type UnitDef } from '../data/gameData'
+import { getUnitDef, isTurretId, type UnitDef } from '../data/gameData'
 
 /** 水平碰撞半径（世界单位）；可在 UnitDef.radius 覆盖 */
 export function unitCollisionRadius(def: UnitDef): number {
@@ -79,11 +79,16 @@ export function resolveUnitCollisions(
         let pushA = overlap * rb * inv
         let pushB = overlap * ra * inv
 
-        // 水晶固定，只推对方
-        if (a.uid === 'crystal') {
+        // 水晶 / 防御塔固定，只推对方
+        const aFixed = a.uid === 'crystal' || isTurretId(a.defId)
+        const bFixed = b.uid === 'crystal' || isTurretId(b.defId)
+        if (aFixed && bFixed) {
+          pushA = 0
+          pushB = 0
+        } else if (aFixed) {
           pushA = 0
           pushB = overlap
-        } else if (b.uid === 'crystal') {
+        } else if (bFixed) {
           pushA = overlap
           pushB = 0
         }

@@ -1,8 +1,10 @@
 import {
   BOARD,
   getUnitDef,
+  isTurretId,
   PLAYER_CARDS,
   START_GOLD,
+  TURRET_CARDS,
   WAVES,
   MAX_WAVE,
   statsAtStar,
@@ -31,6 +33,20 @@ import {
   wavePower,
   type EnemySkillRuntime,
 } from '../data/enemySkills'
+import {
+  CANNON_SPLASH,
+  EMP_STUN_SEC,
+  FLAME_BURN,
+  GATLING_EXTRA,
+  HIVE_EXTRA,
+  LIGHTNING_CHAIN,
+  MISSILE_SPLASH,
+  PLASMA_SLOW,
+  RAILGUN_PIERCE,
+  SHIELD_PULSE,
+  turretSkillOf,
+  type TurretSkillId,
+} from '../data/turretSkills'
 
 export type Phase = 'menu' | 'shop' | 'combat' | 'baseDefense' | 'victory' | 'defeat'
 /** 从首页选择的游玩模式 */
@@ -67,6 +83,19 @@ export interface UnitInstance {
     dmgPerTick: number
     tickLeft: number
   }
+  /** EMP 麻痹剩余秒 */
+  stunLeft?: number
+  /** 喷火灼烧 DoT（敌军） */
+  burn?: {
+    ticksLeft: number
+    dmgPerTick: number
+    tickLeft: number
+  }
+  /** 减速：移速乘数与剩余秒 */
+  slowMul?: number
+  slowLeft?: number
+  /** 护盾塔赋予的吸收护盾 */
+  shieldHp?: number
 }
 
 export interface ShopOffer {
@@ -92,7 +121,17 @@ export type CombatEventType =
   | 'healPulse'
   | 'skill'
 
-export type ProjectileStyle = 'arrow' | 'spear' | 'orb' | 'bolt' | 'bullet'
+export type ProjectileStyle =
+  | 'arrow'
+  | 'spear'
+  | 'orb'
+  | 'bolt'
+  | 'bullet'
+  | 'flame'
+  | 'missile'
+  | 'beam'
+  | 'plasma'
+  | 'emp'
 
 export interface CombatEvent {
   type: CombatEventType
@@ -111,7 +150,7 @@ export interface CombatEvent {
   toH?: number
   /** 弹道飞行时长（秒）；有则特效与伤害结算共用 */
   duration?: number
-  /** 技能演出：enrage / thorns / multishot / leap / regen / spit */
+  /** 技能演出：enrage / thorns / multishot / leap / regen / spit / turret_* */
   skillId?: string
 }
 
@@ -150,6 +189,10 @@ type PendingShot = {
   toX: number
   toY: number
   travelLeft: number
+  attackerUid?: string
+  attackerDefId?: string
+  /** 防御塔命中效果 */
+  turretHit?: TurretSkillId
 }
 
 export class GameState {
@@ -454,12 +497,17 @@ export class GameState {
   }
 
   refreshShopCatalog() {
-    this.shop = PLAYER_CARDS.map((def) => ({
+    this.shop = [...PLAYER_CARDS, ...TURRET_CARDS].map((def) => ({
       kind: 'unit' as const,
       defId: def.id,
       cost: def.cost,
       name: def.name,
     }))
+  }
+
+  /** 场上已部署的防御塔数量（不含临时化身） */
+  get deployedTurretCount(): number {
+    return this.playerUnits.filter((u) => !u.isFpsAvatar && isTurretId(u.defId)).length
   }
 
   findEmptySlot(): { col: number; row: number } | null {
@@ -592,6 +640,12 @@ export class GameState {
       return false
     }
 
+    const card = this.loadout[idx]
+    if (isTurretId(card.defId) && this.deployedTurretCount >= 1) {
+      this.message = '每波只能上场 1 座防御塔'
+      return false
+    }
+
     const slot = col != null && row != null ? { col, row } : this.findEmptySlot()
     if (!slot) {
       this.message = '棋盘已满'
@@ -602,7 +656,6 @@ export class GameState {
       return false
     }
 
-    const card = this.loadout[idx]
     this.loadout.splice(idx, 1)
     this.spawnPlayer(card.defId, slot.col, slot.row, card.star)
     const def = getUnitDef(card.defId)
@@ -645,6 +698,10 @@ export class GameState {
     }
     if (this.armyCount >= MAX_LOADOUT) {
       this.message = `上场已满（手牌+上场最多 ${MAX_LOADOUT}）`
+      return false
+    }
+    if (isTurretId(defId) && this.deployedTurretCount >= 1) {
+      this.message = '每波只能上场 1 座防御塔'
       return false
     }
     const def = getUnitDef(defId)
@@ -859,6 +916,8 @@ export class GameState {
     }
 
     this.tickPoisons(dt, events)
+    this.tickBurns(dt, events)
+    this.tickStatusTimers(dt)
 
     this.resolveLivingCollisions(false)
 
@@ -924,6 +983,8 @@ export class GameState {
     }
 
     this.tickPoisons(dt, events)
+    this.tickBurns(dt, events)
+    this.tickStatusTimers(dt)
 
     this.resolveLivingCollisions(true)
 
@@ -955,7 +1016,7 @@ export class GameState {
 
     if (!inAttackReach(unit.x, unit.y, def, target.x, target.y, target.defId, true)) {
       if (!this.tryEnemyLeap(unit, target, def, events)) {
-        this.moveToward(unit, target.x, target.y, def.moveSpeed, dt)
+        this.moveToward(unit, target.x, target.y, def.moveSpeed * (unit.slowMul ?? 1), dt)
       }
     } else {
       this.setFacing(unit, target.x, target.y)
@@ -1012,15 +1073,26 @@ export class GameState {
     const def = getUnitDef(unit.defId)
     unit.cooldown = Math.max(0, unit.cooldown - dt)
 
+    if (unit.stunLeft != null && unit.stunLeft > 0) {
+      // 麻痹：无法移动与攻击
+      return
+    }
+
     if (unit.team === 'enemy') {
       this.tickEnemySkills(unit, dt, events)
+    }
+
+    // 护盾塔：优先护盾脉冲
+    if (unit.team === 'player' && turretSkillOf(unit.defId) === 'shield') {
+      this.tickShieldTurret(unit, def, events)
+      return
     }
 
     if (def.role === 'healer' && unit.team === 'player') {
       const ally = this.lowestHpAlly(unit)
       if (ally) {
         if (!inAttackReach(unit.x, unit.y, def, ally.x, ally.y, ally.defId)) {
-          this.moveToward(unit, ally.x, ally.y, def.moveSpeed, dt)
+          this.moveToward(unit, ally.x, ally.y, def.moveSpeed * (unit.slowMul ?? 1), dt)
         } else {
           this.setFacing(unit, ally.x, ally.y)
           if (unit.cooldown <= 0) {
@@ -1061,7 +1133,8 @@ export class GameState {
       if (unit.team === 'enemy' && this.tryEnemyLeap(unit, target, def, events)) {
         // 冲刺已拉近
       } else {
-        this.moveToward(unit, target.x, target.y, def.moveSpeed, dt)
+        const speed = def.moveSpeed * (unit.slowMul ?? 1)
+        this.moveToward(unit, target.x, target.y, speed, dt)
       }
     } else {
       this.setFacing(unit, target.x, target.y)
@@ -1188,6 +1261,11 @@ export class GameState {
     def: UnitDef,
     events: CombatEvent[],
   ) {
+    if (attacker.team === 'player' && turretSkillOf(def.id)) {
+      this.resolveTurretAttack(attacker, target, def, events)
+      return
+    }
+
     const style = this.projectileStyleFor(def)
     if (style) {
       const proj: CombatEvent = {
@@ -1227,6 +1305,219 @@ export class GameState {
       attacker,
       melee: true,
     })
+  }
+
+  /** 防御塔专属攻击 */
+  private resolveTurretAttack(
+    attacker: UnitInstance,
+    target: UnitInstance,
+    def: UnitDef,
+    events: CombatEvent[],
+  ) {
+    const skill = turretSkillOf(def.id)
+    if (!skill) return
+
+    switch (skill) {
+      case 'railgun':
+        this.castRailgun(attacker, target, def, events)
+        return
+      case 'lightning':
+        this.fireTurretShot(attacker, target, def, 'beam', attacker.atk, events, 'lightning')
+        return
+      case 'flame':
+        this.fireTurretShot(attacker, target, def, 'flame', attacker.atk, events, 'flame')
+        return
+      case 'missile':
+        this.fireTurretShot(attacker, target, def, 'missile', attacker.atk, events, 'missile')
+        return
+      case 'emp':
+        this.fireTurretShot(attacker, target, def, 'emp', attacker.atk, events, 'emp')
+        return
+      case 'plasma':
+        this.fireTurretShot(attacker, target, def, 'plasma', attacker.atk, events, 'plasma')
+        return
+      case 'cannon':
+        this.fireTurretShot(attacker, target, def, 'orb', attacker.atk, events, 'cannon')
+        return
+      case 'hive': {
+        this.fireTurretShot(attacker, target, def, 'bolt', attacker.atk, events, 'hive')
+        this.castHiveExtras(attacker, target, def, events)
+        return
+      }
+      case 'gatling': {
+        this.fireTurretShot(attacker, target, def, 'bullet', attacker.atk, events)
+        if (Math.random() < GATLING_EXTRA.chance) {
+          const extra = Math.max(1, Math.floor(attacker.atk * GATLING_EXTRA.damageMul))
+          this.fireTurretShot(attacker, target, def, 'bullet', extra, events, 'gatling')
+        }
+        return
+      }
+      case 'shield':
+        // 由 tickShieldTurret 处理
+        return
+      default:
+        this.fireTurretShot(attacker, target, def, 'bolt', attacker.atk, events)
+    }
+  }
+
+  private fireTurretShot(
+    attacker: UnitInstance,
+    target: UnitInstance,
+    def: UnitDef,
+    style: ProjectileStyle,
+    damage: number,
+    events: CombatEvent[],
+    turretHit?: TurretSkillId,
+  ) {
+    const proj: CombatEvent = {
+      type: 'projectile',
+      style,
+      x: target.x,
+      y: target.y,
+      fromX: attacker.x,
+      fromY: attacker.y,
+      toX: target.x,
+      toY: target.y,
+      team: attacker.team,
+      color: def.color,
+      fromH: 0.95,
+      toH: 0.7,
+    }
+    this.enqueueProjectile(attacker, target, style, damage, events, proj, turretHit)
+  }
+
+  private castHiveExtras(
+    attacker: UnitInstance,
+    primary: UnitInstance,
+    def: UnitDef,
+    events: CombatEvent[],
+  ) {
+    const dmg = Math.max(1, Math.floor(attacker.atk * HIVE_EXTRA.damageMul))
+    const ranked = this.enemyUnits
+      .filter((u) => u.hp > 0 && u.uid !== primary.uid)
+      .map((u) => ({ u, d: distance(attacker, u) }))
+      .filter((x) => x.d <= def.range * HIVE_EXTRA.rangeMul)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, HIVE_EXTRA.count)
+
+    if (ranked.length === 0) return
+    events.push({
+      type: 'skill',
+      skillId: 'turret_hive',
+      x: attacker.x,
+      y: attacker.y,
+      team: attacker.team,
+      color: def.color,
+    })
+    for (const { u } of ranked) {
+      this.fireTurretShot(attacker, u, def, 'bolt', dmg, events)
+    }
+  }
+
+  private castRailgun(
+    attacker: UnitInstance,
+    primary: UnitInstance,
+    def: UnitDef,
+    events: CombatEvent[],
+  ) {
+    const dx = primary.x - attacker.x
+    const dy = primary.y - attacker.y
+    const len = Math.hypot(dx, dy) || 1
+    const ux = dx / len
+    const uy = dy / len
+    const endX = primary.x + ux * RAILGUN_PIERCE.extend
+    const endY = primary.y + uy * RAILGUN_PIERCE.extend
+    const maxDist = Math.min(def.range + RAILGUN_PIERCE.extend, len + RAILGUN_PIERCE.extend)
+
+    events.push({
+      type: 'projectile',
+      style: 'beam',
+      x: endX,
+      y: endY,
+      fromX: attacker.x,
+      fromY: attacker.y,
+      toX: endX,
+      toY: endY,
+      team: attacker.team,
+      color: def.color,
+      fromH: 1.0,
+      toH: 0.85,
+      duration: 0.08,
+      skillId: 'turret_railgun',
+    })
+    events.push({
+      type: 'skill',
+      skillId: 'turret_railgun',
+      x: primary.x,
+      y: primary.y,
+      fromX: attacker.x,
+      fromY: attacker.y,
+      toX: endX,
+      toY: endY,
+      team: attacker.team,
+      color: def.color,
+    })
+
+    for (const enemy of this.enemyUnits) {
+      if (enemy.hp <= 0) continue
+      const along = (enemy.x - attacker.x) * ux + (enemy.y - attacker.y) * uy
+      if (along < 0 || along > maxDist) continue
+      const px = attacker.x + ux * along
+      const py = attacker.y + uy * along
+      const lateral = Math.hypot(enemy.x - px, enemy.y - py)
+      if (lateral > RAILGUN_PIERCE.width) continue
+      const mul = enemy.uid === primary.uid ? 1 : RAILGUN_PIERCE.sideMul
+      const dmg = Math.max(1, Math.floor(attacker.atk * mul))
+      this.applyDamageToTarget(enemy, dmg, false, events, { attacker })
+    }
+  }
+
+  private tickShieldTurret(unit: UnitInstance, def: UnitDef, events: CombatEvent[]) {
+    if (unit.cooldown > 0) return
+
+    const ally = this.lowestHpAlly(unit)
+    const enemy = this.nearestEnemy(unit)
+    let acted = false
+
+    if (ally && distance(unit, ally) <= def.range) {
+      const starMul = Math.pow(1.5, unit.star)
+      const amount = Math.round(SHIELD_PULSE.amount * starMul)
+      ally.shieldHp = Math.max(ally.shieldHp ?? 0, amount)
+      this.setFacing(unit, ally.x, ally.y)
+      events.push({
+        type: 'healPulse',
+        x: ally.x,
+        y: ally.y,
+        fromX: unit.x,
+        fromY: unit.y,
+        toX: ally.x,
+        toY: ally.y,
+        team: unit.team,
+        color: def.color,
+      })
+      events.push({
+        type: 'skill',
+        skillId: 'turret_shield',
+        x: ally.x,
+        y: ally.y,
+        fromX: unit.x,
+        fromY: unit.y,
+        toX: ally.x,
+        toY: ally.y,
+        team: unit.team,
+        color: def.color,
+      })
+      acted = true
+    }
+
+    if (enemy && distance(unit, enemy) <= def.range) {
+      const dmg = Math.max(1, Math.floor(unit.atk * SHIELD_PULSE.attackMul))
+      this.setFacing(unit, enemy.x, enemy.y)
+      this.fireTurretShot(unit, enemy, def, 'bolt', dmg, events)
+      acted = true
+    }
+
+    if (acted) unit.cooldown = def.attackInterval
   }
 
   private castMultishot(
@@ -1308,6 +1599,7 @@ export class GameState {
     rawAtk: number,
     events: CombatEvent[],
     proj: CombatEvent,
+    turretHit?: TurretSkillId,
   ) {
     let dmg = rawAtk
     let willBlock = false
@@ -1337,6 +1629,9 @@ export class GameState {
       toX: target.x,
       toY: target.y,
       travelLeft: duration,
+      attackerUid: attacker.uid,
+      attackerDefId: attacker.defId,
+      turretHit,
     })
   }
 
@@ -1358,7 +1653,20 @@ export class GameState {
       // 目标可能已移动：在当前位置结算
       shot.toX = target.x
       shot.toY = target.y
-      this.applyDamageToTarget(target, shot.damage, shot.willBlock, events)
+
+      const attacker =
+        shot.attackerUid != null
+          ? this.playerUnits.find((u) => u.uid === shot.attackerUid) ??
+            this.enemyUnits.find((u) => u.uid === shot.attackerUid)
+          : undefined
+
+      this.applyDamageToTarget(target, shot.damage, shot.willBlock, events, {
+        attacker,
+      })
+
+      if (shot.turretHit && attacker) {
+        this.applyTurretHitEffect(shot.turretHit, attacker, target, shot.damage, events)
+      }
     }
   }
 
@@ -1371,6 +1679,22 @@ export class GameState {
   ) {
     const targetColor =
       target.uid === 'crystal' ? CRYSTAL_DEF.color : getUnitDef(target.defId).color
+
+    // 护盾吸收
+    if (target.shieldHp != null && target.shieldHp > 0 && damage > 0) {
+      const absorb = Math.min(target.shieldHp, damage)
+      target.shieldHp -= absorb
+      damage -= absorb
+      events.push({
+        type: 'block',
+        x: target.x,
+        y: target.y,
+        team: target.team,
+        color: 0x67e8f9,
+      })
+      if (target.shieldHp <= 0) delete target.shieldHp
+      if (damage <= 0) return
+    }
 
     if (willBlock) {
       events.push({
@@ -1490,6 +1814,192 @@ export class GameState {
       })
 
       if (u.poison.ticksLeft <= 0) delete u.poison
+    }
+  }
+
+  /** 防御塔命中后效果 */
+  private applyTurretHitEffect(
+    skill: TurretSkillId,
+    attacker: UnitInstance,
+    target: UnitInstance,
+    hitDamage: number,
+    events: CombatEvent[],
+  ) {
+    const def = getUnitDef(attacker.defId)
+
+    if (skill === 'emp' && target.hp > 0 && target.team === 'enemy') {
+      target.stunLeft = Math.max(target.stunLeft ?? 0, EMP_STUN_SEC)
+      events.push({
+        type: 'skill',
+        skillId: 'turret_emp',
+        x: target.x,
+        y: target.y,
+        fromX: attacker.x,
+        fromY: attacker.y,
+        toX: target.x,
+        toY: target.y,
+        team: attacker.team,
+        color: def.color,
+      })
+      return
+    }
+
+    if (skill === 'flame' && target.hp > 0 && target.team === 'enemy') {
+      const total = Math.max(FLAME_BURN.ticks, Math.floor(attacker.atk * FLAME_BURN.totalMul))
+      const dmgPerTick = Math.max(1, Math.floor(total / FLAME_BURN.ticks))
+      target.burn = {
+        ticksLeft: FLAME_BURN.ticks,
+        dmgPerTick,
+        tickLeft: FLAME_BURN.tickInterval * 0.3,
+      }
+      events.push({
+        type: 'skill',
+        skillId: 'turret_flame',
+        x: target.x,
+        y: target.y,
+        team: attacker.team,
+        color: def.color,
+      })
+      return
+    }
+
+    if (skill === 'plasma' && target.hp > 0 && target.team === 'enemy') {
+      target.slowMul = PLASMA_SLOW.mul
+      target.slowLeft = PLASMA_SLOW.duration
+      events.push({
+        type: 'skill',
+        skillId: 'turret_plasma',
+        x: target.x,
+        y: target.y,
+        team: attacker.team,
+        color: def.color,
+      })
+      return
+    }
+
+    if (skill === 'cannon' || skill === 'missile') {
+      const cfg = skill === 'missile' ? MISSILE_SPLASH : CANNON_SPLASH
+      const splashDmg = Math.max(1, Math.floor(hitDamage * cfg.damageMul))
+      events.push({
+        type: 'skill',
+        skillId: skill === 'missile' ? 'turret_missile' : 'turret_cannon',
+        x: target.x,
+        y: target.y,
+        team: attacker.team,
+        color: def.color,
+      })
+      for (const enemy of this.enemyUnits) {
+        if (enemy.hp <= 0 || enemy.uid === target.uid) continue
+        if (distance(target, enemy) > cfg.radius) continue
+        this.applyDamageToTarget(enemy, splashDmg, false, events, {
+          attacker,
+          skipThorns: true,
+        })
+      }
+      return
+    }
+
+    if (skill === 'lightning') {
+      this.castLightningChain(attacker, target, hitDamage, events)
+    }
+  }
+
+  private castLightningChain(
+    attacker: UnitInstance,
+    primary: UnitInstance,
+    baseDamage: number,
+    events: CombatEvent[],
+  ) {
+    const def = getUnitDef(attacker.defId)
+    let from = primary
+    const hit = new Set<string>([primary.uid])
+
+    for (let i = 0; i < LIGHTNING_CHAIN.jumps; i++) {
+      let next: UnitInstance | null = null
+      let bestD: number = LIGHTNING_CHAIN.searchRadius
+      for (const e of this.enemyUnits) {
+        if (e.hp <= 0 || hit.has(e.uid)) continue
+        const d = distance(from, e)
+        if (d < bestD) {
+          bestD = d
+          next = e
+        }
+      }
+      if (!next) break
+
+      hit.add(next.uid)
+      const mul = LIGHTNING_CHAIN.damageMuls[i] ?? 0.3
+      const dmg = Math.max(1, Math.floor(baseDamage * mul))
+      events.push({
+        type: 'skill',
+        skillId: 'turret_lightning',
+        x: next.x,
+        y: next.y,
+        fromX: from.x,
+        fromY: from.y,
+        toX: next.x,
+        toY: next.y,
+        team: attacker.team,
+        color: def.color,
+      })
+      events.push({
+        type: 'projectile',
+        style: 'beam',
+        x: next.x,
+        y: next.y,
+        fromX: from.x,
+        fromY: from.y,
+        toX: next.x,
+        toY: next.y,
+        team: attacker.team,
+        color: def.color,
+        fromH: 0.9,
+        toH: 0.75,
+        duration: 0.06,
+      })
+      this.applyDamageToTarget(next, dmg, false, events, { attacker, skipThorns: true })
+      from = next
+    }
+  }
+
+  /** 灼烧 DoT（敌军） */
+  private tickBurns(dt: number, events: CombatEvent[]) {
+    for (const u of this.enemyUnits) {
+      if (!u.burn || u.hp <= 0) continue
+      u.burn.tickLeft -= dt
+      if (u.burn.tickLeft > 0) continue
+
+      const dmg = u.burn.dmgPerTick
+      u.burn.ticksLeft -= 1
+      u.burn.tickLeft = FLAME_BURN.tickInterval
+      this.applyDamageToTarget(u, dmg, false, events, { skipThorns: true })
+      events.push({
+        type: 'skill',
+        skillId: 'turret_flame',
+        x: u.x,
+        y: u.y,
+        team: 'player',
+        color: 0xf97316,
+      })
+      if (u.burn.ticksLeft <= 0) delete u.burn
+    }
+  }
+
+  /** 麻痹 / 减速计时 */
+  private tickStatusTimers(dt: number) {
+    const all = [...this.playerUnits, ...this.enemyUnits]
+    for (const u of all) {
+      if (u.stunLeft != null) {
+        u.stunLeft -= dt
+        if (u.stunLeft <= 0) delete u.stunLeft
+      }
+      if (u.slowLeft != null) {
+        u.slowLeft -= dt
+        if (u.slowLeft <= 0) {
+          delete u.slowLeft
+          delete u.slowMul
+        }
+      }
     }
   }
 

@@ -895,8 +895,8 @@ body,
 }
 
 .shop-panel {
-  width: min(780px, calc(100% - 28px));
-  max-height: min(78vh, 640px);
+  width: min(920px, calc(100% - 28px));
+  max-height: min(82vh, 680px);
   padding: 0;
   gap: 0;
   overflow: hidden;
@@ -935,20 +935,22 @@ body,
 }
 
 .shop-tabs {
-  display: flex;
-  gap: 8px;
-  justify-content: center;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 10px;
 }
 
 .shop-tab {
-  min-width: 96px;
-  height: 34px;
-  padding: 0 14px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: rgba(30, 41, 59, 0.85);
   color: var(--muted);
   font-weight: 700;
+  font-size: 12px;
   font-family: inherit;
   cursor: pointer;
 }
@@ -1073,9 +1075,9 @@ body,
 
 .shop-layout {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: minmax(300px, 1.05fr) minmax(0, 1fr);
   gap: 0;
-  min-height: 420px;
+  min-height: 440px;
   flex: 1;
   overflow: hidden;
 }
@@ -1093,7 +1095,8 @@ body,
   }
 
   .shop-side-list {
-    max-height: 180px;
+    max-height: none;
+    overflow: visible;
   }
 }
 
@@ -1101,42 +1104,47 @@ body,
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 14px 12px 14px 14px;
+  padding: 12px 12px 14px;
   border-right: 1px solid rgba(148, 163, 184, 0.12);
   background: rgba(8, 12, 22, 0.35);
   min-height: 0;
 }
 
 .shop-aside-label {
-  padding: 0 6px;
+  padding: 0 4px;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--muted);
   text-transform: uppercase;
+  flex-shrink: 0;
 }
 
 .shop-side-list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+  align-content: start;
   flex: 1;
   min-height: 0;
   max-height: none;
-  overflow: auto;
-  padding-right: 2px;
+  overflow: hidden;
+  padding-right: 0;
 }
 
 .shop-side-item {
   display: grid;
-  grid-template-columns: 18px 1fr auto;
-  align-items: center;
-  gap: 10px;
+  grid-template-columns: 10px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  align-items: start;
+  column-gap: 6px;
+  row-gap: 2px;
   width: 100%;
-  padding: 10px 10px 10px 12px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  background: transparent;
+  min-height: 0;
+  padding: 8px 8px 8px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.1);
+  background: rgba(15, 23, 42, 0.55);
   color: var(--text);
   cursor: pointer;
   text-align: left;
@@ -1146,29 +1154,31 @@ body,
 }
 
 .shop-side-item:hover {
-  background: rgba(51, 65, 85, 0.45);
+  background: rgba(51, 65, 85, 0.55);
 }
 
 .shop-side-item.selected {
-  background: rgba(45, 212, 168, 0.1);
-  border-color: rgba(45, 212, 168, 0.28);
+  background: rgba(45, 212, 168, 0.12);
+  border-color: rgba(45, 212, 168, 0.4);
 }
 
 .shop-side-item.selected::before {
   content: '';
   position: absolute;
   left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 3px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
   border-radius: 0 2px 2px 0;
   background: var(--accent, #2dd4a8);
 }
 
 .shop-side-item .shape-dot {
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
+  grid-row: 1 / span 2;
+  align-self: center;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
   flex-shrink: 0;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
@@ -1177,28 +1187,41 @@ body,
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
+  grid-column: 2;
+  grid-row: 1;
 }
 
 .shop-side-item strong {
-  font-size: 13px;
+  font-size: 11px;
   font-weight: 650;
   line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .shop-side-item small {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 9px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .shop-side-cost {
-  font-size: 12px;
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: start;
+  font-size: 10px;
   font-weight: 700;
   color: var(--warn);
   font-variant-numeric: tabular-nums;
-  padding: 3px 7px;
-  border-radius: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
   background: rgba(251, 191, 36, 0.12);
+  line-height: 1.35;
 }
 
 .shop-detail {

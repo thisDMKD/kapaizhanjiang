@@ -1,6 +1,8 @@
 import * as THREE from 'three'
 import type { Shape, UnitDef } from '../data/gameData'
+import { isTurretDef } from '../data/gameData'
 import { loadCharacterInstance, type CharacterHandle } from './characterLoader'
+import { loadTurretInstance, type TurretHandle } from './turretLoader'
 import { unitCollisionRadius } from '../core/unitCollision'
 
 export function createUnitGeometry(shape: Shape, scale = 1): THREE.BufferGeometry {
@@ -87,9 +89,10 @@ export function createUnitMesh(
 export type UnitRootResult = {
   root: THREE.Group
   whenCharacter?: Promise<CharacterHandle | null>
+  whenTurret?: Promise<TurretHandle | null>
 }
 
-/** 按 UnitDef 创建根节点；有 model 时异步挂人模 */
+/** 按 UnitDef 创建根节点；有 model 时异步挂人模 / 防御塔 */
 export function createUnitRoot(def: UnitDef, scale = 1): UnitRootResult {
   const radius = unitCollisionRadius(def)
   if (!def.model) {
@@ -98,13 +101,33 @@ export function createUnitRoot(def: UnitDef, scale = 1): UnitRootResult {
 
   const group = new THREE.Group()
   group.userData.hasCharacterModel = true
+  group.userData.isTurret = isTurretDef(def)
   addGroundRing(group, def.color, scale, radius)
 
   const socket = new THREE.Group()
   socket.name = 'characterSocket'
   group.add(socket)
 
-  const targetH = 1.25 * scale
+  const targetH = (def.height ?? 1.25) * scale
+
+  if (isTurretDef(def)) {
+    const whenTurret = loadTurretInstance(def.model, targetH)
+      .then((handle) => {
+        const sock = group.getObjectByName('characterSocket')
+        if (!sock) return null
+        sock.clear()
+        sock.add(handle.root)
+        group.userData.turretHandle = handle
+        group.userData.yawPivot = handle.yawPivot
+        return handle
+      })
+      .catch((e) => {
+        console.warn('turret load failed', def.model, e)
+        return null
+      })
+    return { root: group, whenTurret }
+  }
+
   const whenCharacter = loadCharacterInstance(def.model, targetH)
     .then((handle) => {
       const sock = group.getObjectByName('characterSocket')

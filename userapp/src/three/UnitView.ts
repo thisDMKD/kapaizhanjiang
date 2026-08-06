@@ -1,9 +1,10 @@
 import * as THREE from 'three'
 import { CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js'
 import type { UnitInstance } from '../core/GameState'
-import { getUnitDef, starLabel } from '../data/gameData'
+import { getUnitDef, isTurretDef, starLabel } from '../data/gameData'
 import { createUnitRoot } from './unitFactory'
 import type { CharacterHandle } from './characterLoader'
+import type { TurretHandle } from './turretLoader'
 
 export interface UnitView {
   uid: string
@@ -13,7 +14,10 @@ export interface UnitView {
   hpFill: HTMLDivElement
   bobPhase: number
   hasCharacterModel: boolean
+  isTurret: boolean
   character?: CharacterHandle | null
+  turret?: TurretHandle | null
+  yawPivot?: THREE.Object3D | null
   lastX: number
   lastZ: number
   lastAnimTime: number
@@ -26,22 +30,35 @@ export interface UnitView {
   deathBaseY: number
 }
 
+function aimYaw(unit: UnitInstance): number {
+  if (
+    unit.faceDx != null &&
+    unit.faceDz != null &&
+    Math.hypot(unit.faceDx, unit.faceDz) > 0.001
+  ) {
+    return Math.atan2(unit.faceDx, unit.faceDz)
+  }
+  return unit.team === 'player' ? Math.PI : 0
+}
+
 export function createUnitView(unit: UnitInstance): UnitView {
   const def = getUnitDef(unit.defId)
+  const turret = isTurretDef(def)
   const scale =
     def.id === 'boss' || def.id === 'boss_final' || def.id === 'dragon_evo'
       ? 1.65
       : def.id === 'dragon' || def.id === 'mushroom_king' || def.id === 'blue_demon'
         ? 1.4
-        : def.role === 'tank' && def.maxHp >= 200
+        : def.role === 'tank' && def.maxHp >= 200 && !turret
           ? 1.25
           : 1
   const hasCharacterModel = !!def.model
-  const { root, whenCharacter } = createUnitRoot(def, scale)
+  const { root, whenCharacter, whenTurret } = createUnitRoot(def, scale)
   root.position.set(unit.x, 0, unit.y)
   root.userData.uid = unit.uid
   // 玩家朝向敌方（-Z），敌人朝向己方（+Z）；多数人模默认朝 +Z
-  root.rotation.y = unit.team === 'player' ? Math.PI : 0
+  // 防御塔：根节点不转，只转 yawPivot
+  root.rotation.y = turret ? 0 : unit.team === 'player' ? Math.PI : 0
 
   const star = unit.team === 'player' && unit.star > 0 ? ` ${starLabel(unit.star)}` : ''
   const wrap = document.createElement('div')
@@ -52,7 +69,8 @@ export function createUnitView(unit: UnitInstance): UnitView {
   `
   const hpFill = wrap.querySelector('.hp-fill') as HTMLDivElement
   const label = new CSS2DObject(wrap)
-  label.position.set(0, hasCharacterModel ? 1.45 * scale : 1.1 * scale, 0)
+  const labelH = turret ? 1.05 * scale : hasCharacterModel ? 1.45 * scale : 1.1 * scale
+  label.position.set(0, labelH, 0)
   root.add(label)
 
   const view: UnitView = {
@@ -63,7 +81,10 @@ export function createUnitView(unit: UnitInstance): UnitView {
     hpFill,
     bobPhase: Math.random() * Math.PI * 2,
     hasCharacterModel,
+    isTurret: turret,
     character: null,
+    turret: null,
+    yawPivot: null,
     lastX: unit.x,
     lastZ: unit.y,
     lastAnimTime: 0,
@@ -72,6 +93,14 @@ export function createUnitView(unit: UnitInstance): UnitView {
     deathElapsed: 0,
     deathDuration: 1.2,
     deathBaseY: 0,
+  }
+
+  if (whenTurret) {
+    void whenTurret.then((handle) => {
+      view.turret = handle
+      view.yawPivot = handle?.yawPivot ?? null
+      if (handle) handle.yawPivot.rotation.y = aimYaw(unit)
+    })
   }
 
   if (whenCharacter) {
@@ -112,7 +141,7 @@ export function tickUnitDeath(view: UnitView, dt: number): boolean {
   view.character?.update(dt)
 
   const t = Math.min(1, view.deathElapsed / view.deathDuration)
-  if (!view.hasCharacterModel || !view.character) {
+  if (!view.hasCharacterModel || (!view.character && !view.turret)) {
     // 几何单位：下沉 + 缩小
     const sink = t * t * 0.85
     const s = 1 - t * 0.55
@@ -153,7 +182,21 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
   const dist = Math.hypot(dx, dz)
   const moving = dist > 0.002
 
-  if (view.hasCharacterModel) {
+  if (view.isTurret) {
+    view.root.position.set(unit.x, 0, unit.y)
+    view.root.rotation.y = 0
+    const yaw = view.yawPivot ?? (view.root.userData.yawPivot as THREE.Object3D | undefined)
+    if (yaw) {
+      const target = aimYaw(unit)
+      // 平滑转向，避免瞬间甩头
+      let cur = yaw.rotation.y
+      let delta = target - cur
+      while (delta > Math.PI) delta -= Math.PI * 2
+      while (delta < -Math.PI) delta += Math.PI * 2
+      yaw.rotation.y = cur + delta * Math.min(1, dt * 8)
+    }
+    view.turret?.update(dt)
+  } else if (view.hasCharacterModel) {
     // 人模不 bob，避免脚滑
     view.root.position.set(unit.x, 0, unit.y)
 
@@ -212,7 +255,7 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
 
 /** 攻击时按兵种播对应动作 */
 export function triggerUnitAttackAnim(view: UnitView) {
-  if (!view.character || !view.root.visible || view.dying) return
+  if (view.isTurret || !view.character || !view.root.visible || view.dying) return
   let clip = 'attack'
   try {
     const role = getUnitDef(view.defId).role

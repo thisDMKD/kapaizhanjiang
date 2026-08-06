@@ -1,4 +1,4 @@
-﻿import * as THREE from 'three'
+import * as THREE from 'three'
 import { BOARD } from '../data/gameData'
 import { cellToWorld } from '../core/GameState'
 
@@ -47,10 +47,10 @@ function makeArenaFloorTexture(size = 768): THREE.CanvasTexture {
   const cy = size / 2
 
   const base = ctx.createRadialGradient(cx, cy, size * 0.08, cx, cy, size * 0.72)
-  base.addColorStop(0, '#1a2740')
-  base.addColorStop(0.35, '#121c2e')
-  base.addColorStop(0.7, '#0c1320')
-  base.addColorStop(1, '#06090f')
+  base.addColorStop(0, '#2a3d5c')
+  base.addColorStop(0.35, '#1c2b44')
+  base.addColorStop(0.7, '#152238')
+  base.addColorStop(1, '#0e1626')
   ctx.fillStyle = base
   ctx.fillRect(0, 0, size, size)
 
@@ -107,10 +107,10 @@ function makeArenaFloorTexture(size = 768): THREE.CanvasTexture {
   ctx.fillStyle = mid
   ctx.fillRect(size * 0.12, cy - 10, size * 0.76, 20)
 
-  // 外缘暗角
-  const vig = ctx.createRadialGradient(cx, cy, size * 0.42, cx, cy, size * 0.72)
+  // 外缘暗角（减弱，避免军团俯视过暗）
+  const vig = ctx.createRadialGradient(cx, cy, size * 0.48, cx, cy, size * 0.72)
   vig.addColorStop(0, 'rgba(0,0,0,0)')
-  vig.addColorStop(1, 'rgba(0,0,0,0.55)')
+  vig.addColorStop(1, 'rgba(0,0,0,0.28)')
   ctx.fillStyle = vig
   ctx.fillRect(0, 0, size, size)
 
@@ -148,7 +148,7 @@ export function buildBoard(scene: THREE.Scene): {
   const apron = new THREE.Mesh(
     new THREE.PlaneGeometry(floorW + 10, floorD + 10),
     new THREE.MeshStandardMaterial({
-      color: 0x05080e,
+      color: 0x101828,
       roughness: 1,
       metalness: 0,
     }),
@@ -171,11 +171,11 @@ export function buildBoard(scene: THREE.Scene): {
 
   // 抬高一圈石边框（四条边），战斗时仍可见
   const rimMat = new THREE.MeshStandardMaterial({
-    color: 0x243044,
-    metalness: 0.4,
+    color: 0x3a4f6a,
+    metalness: 0.35,
     roughness: 0.5,
     emissive: 0x0ea5a4,
-    emissiveIntensity: 0.04,
+    emissiveIntensity: 0.1,
   })
   const rimH = 0.14
   const rimT = 0.22
@@ -200,9 +200,9 @@ export function buildBoard(scene: THREE.Scene): {
     new THREE.MeshStandardMaterial({
       color: 0xfbbf24,
       emissive: 0xf59e0b,
-      emissiveIntensity: 0.25,
+      emissiveIntensity: 0.4,
       transparent: true,
-      opacity: 0.22,
+      opacity: 0.32,
       roughness: 0.4,
       metalness: 0.1,
       depthWrite: false,
@@ -215,7 +215,7 @@ export function buildBoard(scene: THREE.Scene): {
   const playerCells: THREE.Mesh[] = []
 
   const playerPadMat = new THREE.MeshStandardMaterial({
-    color: 0x134e4a,
+    color: 0x1a6b64,
     metalness: 0.25,
     roughness: 0.65,
     transparent: true,
@@ -232,7 +232,7 @@ export function buildBoard(scene: THREE.Scene): {
   placementLayer.add(playerPad)
 
   const enemyPadMat = new THREE.MeshStandardMaterial({
-    color: 0x4c1d1d,
+    color: 0x6b2a2a,
     metalness: 0.25,
     roughness: 0.65,
     transparent: true,
@@ -254,7 +254,7 @@ export function buildBoard(scene: THREE.Scene): {
     for (let col = 0; col < cols; col++) {
       const pos = cellToWorld(col, row, 'player')
       const cellMat = new THREE.MeshStandardMaterial({
-        color: 0x1a3a34,
+        color: 0x24584f,
         transparent: true,
         opacity: 0.85,
         metalness: 0.15,
@@ -288,7 +288,7 @@ export function buildBoard(scene: THREE.Scene): {
     for (let col = 0; col < cols; col++) {
       const pos = cellToWorld(col, row, 'enemy')
       const cellMat = new THREE.MeshStandardMaterial({
-        color: 0x3a1a1a,
+        color: 0x5a2a2a,
         transparent: true,
         opacity: 0.7,
         metalness: 0.1,

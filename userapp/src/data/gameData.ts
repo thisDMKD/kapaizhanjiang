@@ -3,6 +3,8 @@
 export type Role = 'tank' | 'melee' | 'ranged' | 'mage' | 'healer'
 export type Shape = 'circle' | 'square' | 'diamond' | 'triangle' | 'cross'
 export type Team = 'player' | 'enemy'
+/** 商店分类：兵种武将 / 防御塔 */
+export type UnitKind = 'hero' | 'turret'
 
 export interface UnitDef {
   id: string
@@ -17,15 +19,17 @@ export interface UnitDef {
   attackInterval: number
   /** 攻击距离（世界单位） */
   range: number
-  /** 移动速度（世界单位/秒） */
+  /** 移动速度（世界单位/秒）；防御塔为 0 */
   moveSpeed: number
   healAmount?: number
   /** 水平碰撞半径；默认按兵种推导 */
   radius?: number
   /** 碰撞体总高度；默认按兵种推导 */
   height?: number
-  /** public 下相对路径：`Swat.glb`（characters）或 `enemy/Orc.glb` */
+  /** public 下相对路径：`Swat.glb`（characters）或 `enemy/Orc.glb` / `turrets/...` */
   model?: string
+  /** 默认 hero；turret 走商店「防御塔」分类，且每波仅可上场 1 座 */
+  kind?: UnitKind
 }
 
 export interface WaveEnemy {
@@ -127,6 +131,62 @@ export const PLAYER_CARDS: UnitDef[] = [
   },
 ]
 
+/** 防御塔：模型来自 public/turrets；固定驻守，每波场上最多 1 座 */
+function t(
+  id: string,
+  name: string,
+  color: number,
+  cost: number,
+  maxHp: number,
+  atk: number,
+  attackInterval: number,
+  range: number,
+  model: string,
+  role: Role = 'ranged',
+): UnitDef {
+  return {
+    id,
+    name,
+    role,
+    shape: 'square',
+    color,
+    cost,
+    maxHp,
+    atk,
+    attackInterval,
+    range,
+    moveSpeed: 0,
+    radius: 0.4,
+    height: 0.82,
+    model,
+    kind: 'turret',
+  }
+}
+
+export const TURRET_CARDS: UnitDef[] = [
+  t('turret_emp', 'EMP 塔', 0x38bdf8, 4, 95, 14, 1.1, 4.2, 'turrets/Emp Turret.glb'),
+  t('turret_flame', '喷火塔', 0xf97316, 5, 115, 18, 0.9, 3.2, 'turrets/Flamethrower Turret.glb'),
+  t('turret_gatling', '加特林塔', 0x94a3b8, 6, 100, 11, 0.42, 4.6, 'turrets/Gatelng Gun Turret.glb'),
+  t('turret_cannon', '加农塔', 0xfbbf24, 5, 125, 24, 1.35, 5.0, 'turrets/Gun Cannon Turret.glb'),
+  t('turret_hive', '蜂巢塔', 0xa3e635, 4, 90, 10, 0.7, 3.9, 'turrets/Hive Turret.glb'),
+  t('turret_lightning', '闪电塔', 0xa78bfa, 5, 100, 20, 1.15, 4.9, 'turrets/Lighting Turret.glb'),
+  t('turret_missile', '导弹塔', 0xfb7185, 6, 105, 28, 1.55, 5.6, 'turrets/Missile Turret.glb'),
+  t('turret_plasma', '等离子塔', 0x22d3ee, 5, 100, 16, 0.85, 4.5, 'turrets/Plasma Turret.glb'),
+  t('turret_railgun', '轨道炮塔', 0xe2e8f0, 7, 90, 36, 1.75, 6.2, 'turrets/Rail Gun Turret.glb'),
+  t(
+    'turret_shield',
+    '护盾塔',
+    0x2dd4a8,
+    4,
+    170,
+    8,
+    1.25,
+    3.4,
+    'turrets/Shield Turret.glb',
+    'tank',
+  ),
+]
+
 function e(
   id: string,
   name: string,
@@ -210,13 +270,22 @@ export const ENEMY_UNITS: UnitDef[] = [
 ]
 
 const unitMap = new Map<string, UnitDef>(
-  [...PLAYER_CARDS, ...ENEMY_UNITS].map((u) => [u.id, u]),
+  [...PLAYER_CARDS, ...TURRET_CARDS, ...ENEMY_UNITS].map((u) => [u.id, u]),
 )
 
 export function getUnitDef(id: string): UnitDef {
   const u = unitMap.get(id)
   if (!u) throw new Error(`Unknown unit: ${id}`)
   return u
+}
+
+export function isTurretDef(def: UnitDef): boolean {
+  return def.kind === 'turret'
+}
+
+export function isTurretId(defId: string): boolean {
+  const u = unitMap.get(defId)
+  return !!u && isTurretDef(u)
 }
 
 /** 星级 0–3；每升 1 星相对基础值 ×1.5 */
@@ -247,6 +316,11 @@ export const ROLE_LABEL: Record<Role, string> = {
   ranged: '远程',
   mage: '法师',
   healer: '治疗',
+}
+
+export function unitKindLabel(def: UnitDef): string {
+  if (isTurretDef(def)) return '防御塔'
+  return ROLE_LABEL[def.role]
 }
 
 function w(wave: number, goldReward: number, enemies: WaveEnemy[]): WaveDef {
