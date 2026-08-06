@@ -2,15 +2,68 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { ProjectileStyle } from '../core/GameState'
 import { projectileFlightDuration } from '../core/projectileFlight'
+import { HERO_SKILLS } from '../data/gameData'
 
 const bulletLoader = new GLTFLoader()
 const BULLET_URL = './fps/762x39mm.glb'
+
+let sharedBulletProto: THREE.Group | null = null
+let sharedBulletLoading: Promise<THREE.Group> | null = null
+
+async function loadBulletProto(): Promise<THREE.Group> {
+  if (sharedBulletProto) return sharedBulletProto
+  if (!sharedBulletLoading) {
+    sharedBulletLoading = bulletLoader.loadAsync(BULLET_URL).then((gltf) => {
+      // 只存「视觉」节点：长轴仍为本地 +Y；飞行时挂到外层 Group 再 lookAt
+      const visual = new THREE.Group()
+      visual.name = 'bulletVisual'
+      visual.add(gltf.scene)
+      visual.position.set(0, 0, 0)
+      visual.rotation.set(0, 0, 0)
+      visual.scale.set(1, 1, 1)
+      visual.updateMatrixWorld(true)
+
+      const box = new THREE.Box3().setFromObject(visual)
+      const size = new THREE.Vector3()
+      const center = new THREE.Vector3()
+      box.getSize(size)
+      box.getCenter(center)
+      gltf.scene.position.sub(center)
+
+      const len = Math.max(size.y, 0.001)
+      visual.scale.setScalar(0.32 / len)
+      // 子弹尖朝本地 -Z（Three lookAt 朝向），模型长轴原为 +Y
+      visual.rotation.x = Math.PI / 2
+
+      visual.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          o.castShadow = false
+          o.receiveShadow = false
+          o.frustumCulled = false
+        }
+      })
+      sharedBulletProto = visual
+      sharedBulletLoading = null
+      return visual
+    })
+  }
+  return sharedBulletLoading
+}
+
+/** 启动预热子弹原型 */
+export function preloadBulletModel() {
+  return loadBulletProto()
+}
 
 interface Burst {
   points: THREE.Points
   life: number
   maxLife: number
   velocities: Float32Array
+  /** 初始点大小，用于淡出时缩小 */
+  baseSize: number
+  /** 水平速度阻尼 */
+  drag: number
 }
 
 interface Flash {
@@ -49,6 +102,32 @@ interface Pulse {
   endScale: number
 }
 
+interface HeroQGhost {
+  mesh: THREE.Mesh
+  life: number
+  maxLife: number
+  startScale: number
+}
+
+/** 英雄 Q 翻滚过程特效（与位移同帧推进） */
+interface HeroQDash {
+  fromX: number
+  fromZ: number
+  toX: number
+  toZ: number
+  color: number
+  elapsed: number
+  duration: number
+  nextGhostAt: number
+  landed: boolean
+  ghosts: HeroQGhost[]
+  /** 路径能量带：随进度从起点拉长 */
+  ribbon: THREE.Mesh
+  ribbonCore: THREE.Mesh
+  /** 起点时间环，短旋后淡出 */
+  chronoArcs: THREE.Mesh[]
+}
+
 /** 战斗特效：击杀粒子、受击、格挡、刀锋、弹道、治疗脉冲 */
 export class CombatFx {
   private bursts: Burst[] = []
@@ -57,10 +136,10 @@ export class CombatFx {
   private blocks: BlockFx[] = []
   private projectiles: Projectile[] = []
   private pulses: Pulse[] = []
+  private heroQDashes: HeroQDash[] = []
   private scene: THREE.Scene
   private tmp = new THREE.Vector3()
   private bulletProto: THREE.Group | null = null
-  private bulletLoading: Promise<THREE.Group> | null = null
 
   constructor(scene: THREE.Scene) {
     this.scene = scene
@@ -68,44 +147,9 @@ export class CombatFx {
   }
 
   private async ensureBulletProto(): Promise<THREE.Group> {
-    if (this.bulletProto) return this.bulletProto
-    if (!this.bulletLoading) {
-      this.bulletLoading = bulletLoader.loadAsync(BULLET_URL).then((gltf) => {
-        // 只存「视觉」节点：长轴仍为本地 +Y；飞行时挂到外层 Group 再 lookAt
-        const visual = new THREE.Group()
-        visual.name = 'bulletVisual'
-        visual.add(gltf.scene)
-        visual.position.set(0, 0, 0)
-        visual.rotation.set(0, 0, 0)
-        visual.scale.set(1, 1, 1)
-        visual.updateMatrixWorld(true)
-
-        const box = new THREE.Box3().setFromObject(visual)
-        const size = new THREE.Vector3()
-        const center = new THREE.Vector3()
-        box.getSize(size)
-        box.getCenter(center)
-        // 居中到原点
-        gltf.scene.position.sub(center)
-
-        const len = Math.max(size.y, 0.001)
-        visual.scale.setScalar(0.32 / len)
-        // 子弹尖朝本地 -Z（Three lookAt 朝向），模型长轴原为 +Y
-        visual.rotation.x = Math.PI / 2
-
-        visual.traverse((o) => {
-          if (o instanceof THREE.Mesh) {
-            o.castShadow = false
-            o.receiveShadow = false
-            o.frustumCulled = false
-          }
-        })
-        this.bulletProto = visual
-        this.bulletLoading = null
-        return visual
-      })
-    }
-    return this.bulletLoading
+    const proto = await loadBulletProto()
+    this.bulletProto = proto
+    return proto
   }
 
   /** 外层飞行节点（lookAt）+ 内层视觉（固定轴向校正） */
@@ -128,31 +172,153 @@ export class CombatFx {
   }
 
   spawnKill(x: number, z: number, color: number) {
-    const count = 28
+    // 中心爆闪
+    const flash = new THREE.Mesh(
+      new THREE.SphereGeometry(0.22, 12, 10),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.95,
+        depthWrite: false,
+      }),
+    )
+    flash.position.set(x, 0.75, z)
+    this.scene.add(flash)
+    this.flashes.push({ mesh: flash, life: 0.16, maxLife: 0.16 })
+
+    const glow = new THREE.Mesh(
+      new THREE.SphereGeometry(0.42, 12, 10),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+      }),
+    )
+    glow.position.set(x, 0.72, z)
+    this.scene.add(glow)
+    this.flashes.push({ mesh: glow, life: 0.28, maxLife: 0.28 })
+
+    // 地面冲击环
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(0.2, 0.55, 36),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    )
+    ring.rotation.x = -Math.PI / 2
+    ring.position.set(x, 0.05, z)
+    this.scene.add(ring)
+    this.pulses.push({
+      mesh: ring,
+      life: 0.42,
+      maxLife: 0.42,
+      startScale: 0.55,
+      endScale: 2.8,
+    })
+
+    const outer = new THREE.Mesh(
+      new THREE.RingGeometry(0.45, 0.7, 36),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.45,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    )
+    outer.rotation.x = -Math.PI / 2
+    outer.position.set(x, 0.06, z)
+    this.scene.add(outer)
+    this.pulses.push({
+      mesh: outer,
+      life: 0.32,
+      maxLife: 0.32,
+      startScale: 0.7,
+      endScale: 2.2,
+    })
+
+    // 彩色碎屑（主层）
+    this.pushBurst(x, z, color, {
+      count: 40,
+      size: 0.2,
+      life: 0.7,
+      speedMin: 2.2,
+      speedMax: 5.5,
+      upMin: 2.4,
+      upMax: 5.2,
+      drag: 1.8,
+    })
+    // 亮白火花（副层，更短更快）
+    this.pushBurst(x, z, 0xfff7ed, {
+      count: 22,
+      size: 0.11,
+      life: 0.4,
+      speedMin: 3.5,
+      speedMax: 7.2,
+      upMin: 3.2,
+      upMax: 6.5,
+      drag: 2.4,
+    })
+  }
+
+  private pushBurst(
+    x: number,
+    z: number,
+    color: number,
+    opts: {
+      count: number
+      size: number
+      life: number
+      speedMin: number
+      speedMax: number
+      upMin: number
+      upMax: number
+      drag: number
+    },
+  ) {
+    const { count, size, life, speedMin, speedMax, upMin, upMax, drag } = opts
     const positions = new Float32Array(count * 3)
     const velocities = new Float32Array(count * 3)
     for (let i = 0; i < count; i++) {
-      positions[i * 3] = x
-      positions[i * 3 + 1] = 0.6
-      positions[i * 3 + 2] = z
+      const jitter = 0.08 * Math.random()
+      positions[i * 3] = x + (Math.random() - 0.5) * jitter
+      positions[i * 3 + 1] = 0.55 + Math.random() * 0.35
+      positions[i * 3 + 2] = z + (Math.random() - 0.5) * jitter
+
       const theta = Math.random() * Math.PI * 2
-      const speed = 1.5 + Math.random() * 3.5
-      velocities[i * 3] = Math.cos(theta) * speed
-      velocities[i * 3 + 1] = 2 + Math.random() * 3
-      velocities[i * 3 + 2] = Math.sin(theta) * speed
+      const elev = 0.25 + Math.random() * 0.85
+      const speed = speedMin + Math.random() * (speedMax - speedMin)
+      const horiz = Math.cos(elev) * speed
+      velocities[i * 3] = Math.cos(theta) * horiz
+      velocities[i * 3 + 1] = upMin + Math.random() * (upMax - upMin)
+      velocities[i * 3 + 2] = Math.sin(theta) * horiz
     }
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3))
     const mat = new THREE.PointsMaterial({
       color,
-      size: 0.18,
+      size,
       transparent: true,
       opacity: 1,
       depthWrite: false,
+      sizeAttenuation: true,
+      blending: THREE.AdditiveBlending,
     })
     const points = new THREE.Points(geo, mat)
     this.scene.add(points)
-    this.bursts.push({ points, life: 0.55, maxLife: 0.55, velocities })
+    this.bursts.push({
+      points,
+      life,
+      maxLife: life,
+      velocities,
+      baseSize: size,
+      drag,
+    })
   }
 
   spawnHit(x: number, z: number) {
@@ -213,6 +379,21 @@ export class CombatFx {
     toX?: number,
     toZ?: number,
   ) {
+    if (skillId === 'hero_w') {
+      this.spawnHeroSlowPulse(x, z, color, HERO_SKILLS.w.radius)
+      return
+    }
+    if (skillId === 'hero_q') {
+      if (fromX != null && fromZ != null) {
+        this.spawnHeroQTrail(fromX, fromZ, toX ?? x, toZ ?? z, color)
+      }
+      return
+    }
+    if (skillId === 'hero_dodge') {
+      this.spawnHeroDodge(x, z, color)
+      return
+    }
+
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(0.25, 0.55, 28),
       new THREE.MeshBasicMaterial({
@@ -321,6 +502,625 @@ export class CombatFx {
       dome.position.set(x, 0.7, z)
       this.scene.add(dome)
       this.flashes.push({ mesh: dome, life: 0.45, maxLife: 0.45 })
+    }
+  }
+
+  /** 英雄 W：与 R 同半径的多层环形脉冲 */
+  spawnHeroSlowPulse(x: number, z: number, color: number, radius = 5.5) {
+    const waves = [
+      { life: 0.55, inner: 0.88, outer: 1.0, opacity: 0.85, y: 0.07 },
+      { life: 0.7, inner: 0.72, outer: 0.9, opacity: 0.55, y: 0.085 },
+      { life: 0.85, inner: 0.55, outer: 0.78, opacity: 0.35, y: 0.1 },
+    ]
+    for (const w of waves) {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(radius * w.inner, radius * w.outer, 80),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: w.opacity,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      ring.rotation.x = -Math.PI / 2
+      ring.position.set(x, w.y, z)
+      ring.scale.setScalar(0.08)
+      this.scene.add(ring)
+      this.pulses.push({
+        mesh: ring,
+        life: w.life,
+        maxLife: w.life,
+        startScale: 0.08,
+        endScale: 1.05,
+      })
+    }
+
+    const core = new THREE.Mesh(
+      new THREE.CircleGeometry(radius * 0.22, 40),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.35,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    core.rotation.x = -Math.PI / 2
+    core.position.set(x, 0.05, z)
+    this.scene.add(core)
+    this.pulses.push({ mesh: core, life: 0.4, maxLife: 0.4, startScale: 0.3, endScale: 1.6 })
+  }
+
+  /** 右键锁定目标：瞬时准星确认脉冲 */
+  spawnLockOnPulse(x: number, z: number, color = 0x22d3ee) {
+    const soft = 0x67e8f9
+    for (const [inner, outer, life, startS, endS, y, c] of [
+      [0.2, 0.48, 0.32, 0.45, 1.9, 0.07, color],
+      [0.35, 0.55, 0.42, 0.55, 2.35, 0.09, soft],
+    ] as const) {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(inner, outer, 36),
+        new THREE.MeshBasicMaterial({
+          color: c,
+          transparent: true,
+          opacity: 0.95,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      ring.rotation.x = -Math.PI / 2
+      ring.position.set(x, y, z)
+      this.scene.add(ring)
+      this.pulses.push({
+        mesh: ring,
+        life,
+        maxLife: life,
+        startScale: startS,
+        endScale: endS,
+      })
+    }
+
+    // 菱形确认闪
+    const diamond = new THREE.Mesh(
+      new THREE.RingGeometry(0.18, 0.28, 4),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    diamond.rotation.x = -Math.PI / 2
+    diamond.rotation.z = Math.PI / 4
+    diamond.position.set(x, 0.1, z)
+    this.scene.add(diamond)
+    this.pulses.push({
+      mesh: diamond,
+      life: 0.28,
+      maxLife: 0.28,
+      startScale: 0.4,
+      endScale: 1.6,
+    })
+  }
+
+  /** 右键移动：地面点击回馈（RTS 落点标记） */
+  spawnMoveMarker(x: number, z: number, color = 0x7dd3fc) {
+    const core = new THREE.Mesh(
+      new THREE.RingGeometry(0.08, 0.22, 28),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    core.rotation.x = -Math.PI / 2
+    core.position.set(x, 0.07, z)
+    this.scene.add(core)
+    this.pulses.push({ mesh: core, life: 0.35, maxLife: 0.35, startScale: 0.55, endScale: 1.35 })
+
+    const wave = new THREE.Mesh(
+      new THREE.RingGeometry(0.2, 0.32, 36),
+      new THREE.MeshBasicMaterial({
+        color: 0xe0f2fe,
+        transparent: true,
+        opacity: 0.75,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    wave.rotation.x = -Math.PI / 2
+    wave.position.set(x, 0.08, z)
+    this.scene.add(wave)
+    this.pulses.push({ mesh: wave, life: 0.45, maxLife: 0.45, startScale: 0.4, endScale: 2.4 })
+
+    // 十字准星短闪
+    for (const rot of [0, Math.PI / 2]) {
+      const bar = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.55, 0.06),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      bar.rotation.x = -Math.PI / 2
+      bar.rotation.z = rot
+      bar.position.set(x, 0.09, z)
+      this.scene.add(bar)
+      this.flashes.push({ mesh: bar, life: 0.28, maxLife: 0.28 })
+    }
+  }
+
+  /** 英雄 Q：回溯跃迁 — 起点时碎裂 + 位移中残影拖尾 + 落地冲击（对齐翻滚时长） */
+  spawnHeroQTrail(fromX: number, fromZ: number, toX: number, toZ: number, color: number) {
+    const dx = toX - fromX
+    const dz = toZ - fromZ
+    const len = Math.hypot(dx, dz) || 0.01
+    const yaw = Math.atan2(dx, dz)
+    const soft = HERO_SKILLS.colorSoft
+
+    this.spawnHeroQStart(fromX, fromZ, color, soft)
+
+    // 路径能量带：从起点随进度拉长（Plane 本地 Y = 路径向）
+    const ribbon = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.5, len, 1, 1),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.5,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    ribbon.rotation.x = -Math.PI / 2
+    ribbon.rotation.z = yaw
+    ribbon.position.set(fromX, 0.07, fromZ)
+    ribbon.scale.set(1, 0.02, 1)
+    this.scene.add(ribbon)
+
+    const ribbonCore = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.14, len, 1, 1),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.75,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    ribbonCore.rotation.x = -Math.PI / 2
+    ribbonCore.rotation.z = yaw
+    ribbonCore.position.set(fromX, 0.09, fromZ)
+    ribbonCore.scale.set(1, 0.02, 1)
+    this.scene.add(ribbonCore)
+
+    // 起点「时之环」：短旋后由 update 淡出
+    const chronoArcs: THREE.Mesh[] = []
+    for (const [radius, tube, lifeOp, y] of [
+      [0.55, 0.035, 0.9, 0.55],
+      [0.78, 0.028, 0.55, 0.72],
+    ] as const) {
+      const arc = new THREE.Mesh(
+        new THREE.TorusGeometry(radius, tube, 8, 48, Math.PI * 1.35),
+        new THREE.MeshBasicMaterial({
+          color: lifeOp > 0.7 ? soft : color,
+          transparent: true,
+          opacity: lifeOp,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      arc.position.set(fromX, y, fromZ)
+      arc.rotation.x = Math.PI / 2
+      this.scene.add(arc)
+      chronoArcs.push(arc)
+    }
+
+    this.heroQDashes.push({
+      fromX,
+      fromZ,
+      toX,
+      toZ,
+      color,
+      elapsed: 0,
+      duration: HERO_SKILLS.q.duration,
+      nextGhostAt: 0,
+      landed: false,
+      ghosts: [],
+      ribbon,
+      ribbonCore,
+      chronoArcs,
+    })
+  }
+
+  private spawnHeroQStart(x: number, z: number, color: number, soft: number) {
+    // 双层起步冲击环
+    for (const [inner, outer, life, startS, endS, y, c] of [
+      [0.16, 0.42, 0.38, 0.45, 2.35, 0.06, soft],
+      [0.28, 0.48, 0.48, 0.55, 2.8, 0.08, color],
+    ] as const) {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(inner, outer, 36),
+        new THREE.MeshBasicMaterial({
+          color: c,
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      ring.rotation.x = -Math.PI / 2
+      ring.position.set(x, y, z)
+      this.scene.add(ring)
+      this.pulses.push({
+        mesh: ring,
+        life,
+        maxLife: life,
+        startScale: startS,
+        endScale: endS,
+      })
+    }
+
+    // 身侧时碎闪光柱
+    const column = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.12, 0.28, 1.4, 12, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: soft,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      }),
+    )
+    column.position.set(x, 0.75, z)
+    this.scene.add(column)
+    this.flashes.push({ mesh: column, life: 0.28, maxLife: 0.28 })
+
+    const core = new THREE.Mesh(
+      new THREE.SphereGeometry(0.32, 14, 12),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.7,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    core.position.set(x, 0.85, z)
+    this.scene.add(core)
+    this.flashes.push({ mesh: core, life: 0.2, maxLife: 0.2 })
+
+    // 上扬时碎片
+    this.pushBurst(x, z, color, {
+      count: 18,
+      size: 0.12,
+      life: 0.45,
+      speedMin: 1.2,
+      speedMax: 3.2,
+      upMin: 2.8,
+      upMax: 5.5,
+      drag: 2.2,
+    })
+    this.pushBurst(x, z, 0xe0f2fe, {
+      count: 10,
+      size: 0.07,
+      life: 0.32,
+      speedMin: 2.0,
+      speedMax: 4.5,
+      upMin: 3.5,
+      upMax: 6.2,
+      drag: 2.8,
+    })
+  }
+
+  private spawnHeroQGhost(
+    x: number,
+    z: number,
+    yaw: number,
+    color: number,
+    progress: number,
+  ): HeroQGhost {
+    // 竖直残影环：略扁椭圆，朝位移方向
+    const ghost = new THREE.Mesh(
+      new THREE.TorusGeometry(0.38, 0.04, 6, 28),
+      new THREE.MeshBasicMaterial({
+        color: progress < 0.5 ? 0xe0f2fe : color,
+        transparent: true,
+        opacity: 0.85 * (1 - progress * 0.35),
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    ghost.position.set(x, 0.75, z)
+    ghost.rotation.order = 'YXZ'
+    ghost.rotation.y = yaw
+    ghost.rotation.x = Math.PI / 2.35
+    ghost.scale.set(0.55, 1.15, 0.7)
+    this.scene.add(ghost)
+
+    // 脚下脚印脉冲
+    const foot = new THREE.Mesh(
+      new THREE.RingGeometry(0.1, 0.26, 24),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.7,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    foot.rotation.x = -Math.PI / 2
+    foot.position.set(x, 0.06, z)
+    this.scene.add(foot)
+    this.pulses.push({
+      mesh: foot,
+      life: 0.32,
+      maxLife: 0.32,
+      startScale: 0.65,
+      endScale: 1.55,
+    })
+
+    return {
+      mesh: ghost,
+      life: 0.28,
+      maxLife: 0.28,
+      startScale: 0.9,
+    }
+  }
+
+  private spawnHeroQLand(x: number, z: number, color: number) {
+    const soft = HERO_SKILLS.colorSoft
+    for (const [inner, outer, life, startS, endS, y, c] of [
+      [0.14, 0.4, 0.36, 0.4, 2.1, 0.06, color],
+      [0.32, 0.5, 0.48, 0.5, 2.6, 0.08, soft],
+    ] as const) {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(inner, outer, 36),
+        new THREE.MeshBasicMaterial({
+          color: c,
+          transparent: true,
+          opacity: 0.88,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      ring.rotation.x = -Math.PI / 2
+      ring.position.set(x, y, z)
+      this.scene.add(ring)
+      this.pulses.push({
+        mesh: ring,
+        life,
+        maxLife: life,
+        startScale: startS,
+        endScale: endS,
+      })
+    }
+
+    const fill = new THREE.Mesh(
+      new THREE.CircleGeometry(0.38, 28),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.5,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    fill.rotation.x = -Math.PI / 2
+    fill.position.set(x, 0.05, z)
+    this.scene.add(fill)
+    this.pulses.push({
+      mesh: fill,
+      life: 0.32,
+      maxLife: 0.32,
+      startScale: 0.3,
+      endScale: 1.7,
+    })
+
+    const spark = new THREE.Mesh(
+      new THREE.SphereGeometry(0.28, 12, 10),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    spark.position.set(x, 0.7, z)
+    this.scene.add(spark)
+    this.flashes.push({ mesh: spark, life: 0.22, maxLife: 0.22 })
+
+    this.pushBurst(x, z, color, {
+      count: 14,
+      size: 0.1,
+      life: 0.38,
+      speedMin: 1.5,
+      speedMax: 3.8,
+      upMin: 1.8,
+      upMax: 4.2,
+      drag: 2.4,
+    })
+  }
+
+  private updateHeroQDashes(dt: number) {
+    for (let i = this.heroQDashes.length - 1; i >= 0; i--) {
+      const d = this.heroQDashes[i]
+      d.elapsed += dt
+      const rawT = Math.min(1, d.elapsed / d.duration)
+      // 与 GameState.tickHeroDash 同款 smoothstep
+      const s = rawT * rawT * (3 - 2 * rawT)
+      const px = d.fromX + (d.toX - d.fromX) * s
+      const pz = d.fromZ + (d.toZ - d.fromZ) * s
+      const yaw = Math.atan2(d.toX - d.fromX, d.toZ - d.fromZ)
+
+      // 能量带从起点拉向当前位置
+      const half = s * 0.5
+      d.ribbon.position.set(
+        d.fromX + (d.toX - d.fromX) * half,
+        0.07,
+        d.fromZ + (d.toZ - d.fromZ) * half,
+      )
+      d.ribbonCore.position.set(
+        d.fromX + (d.toX - d.fromX) * half,
+        0.09,
+        d.fromZ + (d.toZ - d.fromZ) * half,
+      )
+      const trailScale = Math.max(0.02, s)
+      d.ribbon.scale.set(1, trailScale, 1)
+      d.ribbonCore.scale.set(1, trailScale, 1)
+      const ribbonMat = d.ribbon.material as THREE.MeshBasicMaterial
+      const coreMat = d.ribbonCore.material as THREE.MeshBasicMaterial
+      const trailFade = rawT < 1 ? 0.55 : Math.max(0, 1 - (d.elapsed - d.duration) / 0.28)
+      ribbonMat.opacity = 0.5 * trailFade
+      coreMat.opacity = 0.75 * trailFade
+
+      // 起点时之环旋转并淡出
+      const chronoU = Math.max(0, 1 - d.elapsed / 0.42)
+      for (let a = 0; a < d.chronoArcs.length; a++) {
+        const arc = d.chronoArcs[a]
+        arc.rotation.z += dt * (a === 0 ? 10 : -7)
+        const mat = arc.material as THREE.MeshBasicMaterial
+        mat.opacity = chronoU * (a === 0 ? 0.9 : 0.55)
+        arc.scale.setScalar(0.85 + (1 - chronoU) * 0.55)
+      }
+
+      // 沿途残影
+      if (rawT < 1 && d.elapsed >= d.nextGhostAt) {
+        d.ghosts.push(this.spawnHeroQGhost(px, pz, yaw, d.color, rawT))
+        d.nextGhostAt = d.elapsed + 0.055
+      }
+
+      for (let g = d.ghosts.length - 1; g >= 0; g--) {
+        const ghost = d.ghosts[g]
+        ghost.life -= dt
+        const u = Math.max(0, ghost.life / ghost.maxLife)
+        const mat = ghost.mesh.material as THREE.MeshBasicMaterial
+        mat.opacity = u * 0.8
+        ghost.mesh.scale.set(ghost.startScale * (0.7 + 0.3 * u), 1.15 * (0.75 + 0.25 * u), 0.7)
+        ghost.mesh.position.y = 0.75 + (1 - u) * 0.25
+        if (ghost.life <= 0) {
+          this.disposeMesh(ghost.mesh)
+          d.ghosts.splice(g, 1)
+        }
+      }
+
+      if (rawT >= 1 && !d.landed) {
+        d.landed = true
+        this.spawnHeroQLand(d.toX, d.toZ, d.color)
+      }
+
+      // 落地后再留一瞬拖尾淡出
+      if (d.landed && d.elapsed >= d.duration + 0.3 && d.ghosts.length === 0) {
+        this.disposeMesh(d.ribbon)
+        this.disposeMesh(d.ribbonCore)
+        for (const arc of d.chronoArcs) this.disposeMesh(arc)
+        this.heroQDashes.splice(i, 1)
+      }
+    }
+  }
+
+  /** 英雄 E：闪避成功残影 + 侧闪弧 */
+  spawnHeroDodge(x: number, z: number, color = 0x22d3ee) {
+    // 双重残影环
+    for (const [scale, life, op, y] of [
+      [0.7, 0.4, 0.85, 0.08],
+      [1.0, 0.55, 0.5, 0.1],
+    ] as const) {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(0.25, 0.42, 36),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: op,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      ring.rotation.x = -Math.PI / 2
+      ring.position.set(x, y, z)
+      this.scene.add(ring)
+      this.pulses.push({
+        mesh: ring,
+        life,
+        maxLife: life,
+        startScale: scale,
+        endScale: scale + 1.4,
+      })
+    }
+
+    // 中心闪白
+    const flash = new THREE.Mesh(
+      new THREE.SphereGeometry(0.28, 12, 10),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.75,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    flash.position.set(x, 0.9, z)
+    this.scene.add(flash)
+    this.flashes.push({ mesh: flash, life: 0.18, maxLife: 0.18 })
+
+    // 侧向闪避弧
+    for (const side of [-1, 1]) {
+      const arc = new THREE.Mesh(
+        new THREE.TorusGeometry(0.55, 0.045, 6, 20, Math.PI * 0.7),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.9,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      arc.position.set(x + side * 0.15, 0.85, z)
+      arc.rotation.order = 'YXZ'
+      arc.rotation.y = side * 0.4
+      arc.rotation.x = Math.PI / 2
+      this.scene.add(arc)
+      this.slashes.push({ mesh: arc, life: 0.28, maxLife: 0.28 })
+    }
+
+    // 小粒子爆散
+    for (let i = 0; i < 10; i++) {
+      const ang = (i / 10) * Math.PI * 2
+      const spark = new THREE.Mesh(
+        new THREE.SphereGeometry(0.045, 6, 6),
+        new THREE.MeshBasicMaterial({
+          color: i % 2 === 0 ? color : 0xe0f2fe,
+          transparent: true,
+          opacity: 0.95,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      spark.position.set(x + Math.cos(ang) * 0.2, 0.7, z + Math.sin(ang) * 0.2)
+      this.scene.add(spark)
+      this.flashes.push({ mesh: spark, life: 0.22 + (i % 3) * 0.04, maxLife: 0.26 })
     }
   }
 
@@ -611,20 +1411,34 @@ export class CombatFx {
   }
 
   update(dt: number) {
+    this.updateHeroQDashes(dt)
+
     for (let i = this.bursts.length - 1; i >= 0; i--) {
       const b = this.bursts[i]
       b.life -= dt
       const pos = b.points.geometry.attributes.position as THREE.BufferAttribute
       const arr = pos.array as Float32Array
+      const damp = Math.max(0, 1 - b.drag * dt)
       for (let p = 0; p < arr.length; p += 3) {
         arr[p] += b.velocities[p] * dt
         arr[p + 1] += b.velocities[p + 1] * dt
         arr[p + 2] += b.velocities[p + 2] * dt
-        b.velocities[p + 1] -= 9 * dt
+        b.velocities[p] *= damp
+        b.velocities[p + 2] *= damp
+        b.velocities[p + 1] -= 11 * dt
+        // 落地微弹：贴地后略减速
+        if (arr[p + 1] < 0.04) {
+          arr[p + 1] = 0.04
+          b.velocities[p + 1] *= -0.25
+          b.velocities[p] *= 0.7
+          b.velocities[p + 2] *= 0.7
+        }
       }
       pos.needsUpdate = true
       const mat = b.points.material as THREE.PointsMaterial
-      mat.opacity = Math.max(0, b.life / b.maxLife)
+      const u = Math.max(0, b.life / b.maxLife)
+      mat.opacity = u * u
+      mat.size = b.baseSize * (0.35 + 0.65 * u)
       if (b.life <= 0) {
         this.scene.remove(b.points)
         b.points.geometry.dispose()
@@ -746,11 +1560,18 @@ export class CombatFx {
       if (p.trail) this.disposeMesh(p.trail)
     }
     for (const p of this.pulses) this.disposeMesh(p.mesh)
+    for (const d of this.heroQDashes) {
+      this.disposeMesh(d.ribbon)
+      this.disposeMesh(d.ribbonCore)
+      for (const arc of d.chronoArcs) this.disposeMesh(arc)
+      for (const g of d.ghosts) this.disposeMesh(g.mesh)
+    }
     this.bursts = []
     this.flashes = []
     this.slashes = []
     this.blocks = []
     this.projectiles = []
     this.pulses = []
+    this.heroQDashes = []
   }
 }

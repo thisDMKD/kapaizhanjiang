@@ -100,10 +100,10 @@
         <div class="btns btns-left">
           <div class="backpack-btn-wrap">
             <button id="btn-backpack" type="button" class="hud-btn hud-backpack">
-              背包 (B)
+              编队 (B)
               <span id="backpack-count" class="badge">0</span>
             </button>
-            <div id="backpack-empty-tip" class="bubble-tip hidden" role="status">没有卡牌</div>
+            <div id="backpack-empty-tip" class="bubble-tip hidden" role="status">编队为空</div>
           </div>
         </div>
         <div id="loadout-bar" class="loadout-bar" aria-label="编队">
@@ -122,7 +122,7 @@
           <header class="shop-head">
             <div class="shop-head-copy">
               <h2 id="shop-title">商店</h2>
-              <p class="shop-sub" id="shop-hint">购入进仓库 · 背包内三合一升星</p>
+              <p class="shop-sub" id="shop-hint">购入进编队 · 三张相同可合成升星</p>
             </div>
             <button id="btn-shop-close" type="button" class="icon-btn" aria-label="关闭">×</button>
           </header>
@@ -169,26 +169,24 @@
         <div class="fuse-stage"></div>
       </div>
 
-      <!-- 背包配置台 -->
+      <!-- 编队管理：合成 / 回收 -->
       <div id="backpack-modal" class="modal hidden" aria-hidden="true">
         <div class="modal-backdrop" id="backpack-backdrop"></div>
         <div class="modal-panel backpack-panel" role="dialog" aria-labelledby="backpack-title">
           <header class="modal-head">
-            <h2 id="backpack-title">背包配置</h2>
-            <button id="btn-backpack-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+            <h2 id="backpack-title">编队管理</h2>
+            <div class="backpack-head-actions">
+              <button type="button" id="btn-quick-fuse" class="cfg-toolbar-btn">快速合成</button>
+              <button id="btn-backpack-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+            </div>
           </header>
-          <p class="hint">仓库购入 → 加入编队 → 底部部署 · 右键合成升星</p>
+          <p class="hint">商店购入直接进编队 · 拖到棋盘或点选后点格子部署 · 三张同名同星可合成</p>
 
-          <div class="cfg-columns">
-            <section class="cfg-section">
-              <h3 class="cfg-title">仓库 <span id="stash-count" class="cfg-count">0</span></h3>
-              <div id="stash-list" class="cfg-card-grid"></div>
-              <p id="stash-empty" class="cfg-empty">仓库为空，先去商店购买</p>
-            </section>
+          <div class="cfg-columns cfg-columns-single">
             <section class="cfg-section">
               <h3 class="cfg-title">编队 <span id="loadout-cfg-count" class="cfg-count">0/7</span></h3>
               <div id="loadout-cfg-list" class="cfg-card-grid"></div>
-              <p id="loadout-cfg-empty" class="cfg-empty">编队为空，从仓库加入（手牌+上场合计最多 7）</p>
+              <p id="loadout-cfg-empty" class="cfg-empty">编队为空，去商店购买（未上场+上场合计最多 7）</p>
             </section>
           </div>
         </div>
@@ -196,9 +194,8 @@
 
       <div id="ctx-menu" class="ctx-menu hidden" role="menu">
         <button type="button" data-action="fuse" role="menuitem" class="hidden">合成</button>
-        <button type="button" data-action="to-loadout" role="menuitem" class="hidden">加入编队</button>
-        <button type="button" data-action="to-stash" role="menuitem" class="hidden">移回仓库</button>
-        <button type="button" data-action="delete" role="menuitem">删除</button>
+        <button type="button" data-action="recycle" role="menuitem" class="hidden">回收</button>
+        <button type="button" data-action="delete" role="menuitem">撤回编队</button>
       </div>
 
       <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -209,25 +206,124 @@
         <div class="combat-intro-label" id="combat-intro-label">即将开战</div>
       </div>
 
+      <!-- 启动资源加载（首页门禁） -->
+      <div id="boot-loading" class="boot-loading" aria-live="polite" aria-busy="true">
+        <div class="boot-loading-bg" aria-hidden="true"></div>
+        <div class="boot-loading-content">
+          <p class="boot-brand">卡牌战将</p>
+          <p class="boot-status" id="boot-status">正在加载模型…</p>
+          <div class="boot-bar" aria-hidden="true">
+            <div id="boot-bar-fill" class="boot-bar-fill"></div>
+          </div>
+          <p class="boot-pct" id="boot-pct">0%</p>
+        </div>
+      </div>
+
       <!-- 首页 / 模式选择 -->
-      <div id="home-screen" class="home-screen" aria-hidden="false">
+      <div id="home-screen" class="home-screen hidden" aria-hidden="true">
         <div class="home-bg" aria-hidden="true"></div>
         <div class="home-content">
           <p class="home-brand">卡牌战将</p>
           <h1 class="home-title">选择作战方式</h1>
-          <p class="home-sub">组建军团自动开战，或化身枪兵亲自上阵</p>
+          <p class="home-sub">花钱买兵，摆上战场，一波波打退敌人</p>
           <div class="home-modes">
             <button type="button" class="home-mode-card" id="btn-mode-legion" data-mode="legion">
-              <span class="home-mode-tag">俯视</span>
+              <span class="home-mode-tag">轻松观战</span>
               <strong>军团模式</strong>
-              <small>商店购卡 · 编队部署 · 自动波次对战</small>
+              <small>买好兵摆好阵，开战后天兵自动打，你负责指挥布局</small>
             </button>
             <button type="button" class="home-mode-card" id="btn-mode-gunner" data-mode="gunner">
-              <span class="home-mode-tag">FPS</span>
+              <span class="home-mode-tag">亲自上阵</span>
               <strong>枪兵模式</strong>
-              <small>第一人称建造 · 数字键选兵 · 射击清波</small>
+              <small>自己走到战场上放兵，再拿起枪亲自消灭敌军</small>
+            </button>
+            <button type="button" class="home-mode-card" id="btn-mode-hero" data-mode="hero">
+              <span class="home-mode-tag">单人冲锋</span>
+              <strong>英雄模式</strong>
+              <small>选一名英雄亲自作战，右键移动攻击，用技能清波</small>
             </button>
           </div>
+          <button type="button" id="btn-how-to-play" class="home-howto-btn">玩法介绍</button>
+        </div>
+      </div>
+
+      <!-- 英雄选择 -->
+      <div id="hero-pick" class="hero-pick hidden" aria-hidden="true">
+        <div class="hero-pick-panel">
+          <h2 class="hero-pick-title">选择英雄</h2>
+          <p class="hero-pick-sub">当前仅宇航员可出战</p>
+          <div id="hero-pick-list" class="hero-pick-list"></div>
+          <button type="button" id="btn-hero-pick-back" class="hero-pick-back">返回首页</button>
+        </div>
+      </div>
+
+      <!-- 英雄技能栏 -->
+      <div id="hero-skill-bar" class="hero-skill-bar hidden" aria-hidden="true">
+        <button type="button" class="hero-skill" data-skill="q" title="Q 回溯跃迁">
+          <span class="hero-skill-key">Q</span>
+          <span class="hero-skill-name">跃迁</span>
+          <span class="hero-skill-cd" data-cd="q"></span>
+        </button>
+        <button type="button" class="hero-skill" data-skill="w" title="W 迟滞力场">
+          <span class="hero-skill-key">W</span>
+          <span class="hero-skill-name">减速</span>
+          <span class="hero-skill-cd" data-cd="w"></span>
+        </button>
+        <button type="button" class="hero-skill is-passive" data-skill="e" title="被动：50% 闪避" disabled>
+          <span class="hero-skill-key">E</span>
+          <span class="hero-skill-name">闪避</span>
+          <span class="hero-skill-passive">50%</span>
+        </button>
+        <button type="button" class="hero-skill" data-skill="r" title="R 禁锢穹顶">
+          <span class="hero-skill-key">R</span>
+          <span class="hero-skill-name">禁锢</span>
+          <span class="hero-skill-cd" data-cd="r"></span>
+        </button>
+      </div>
+
+      <div id="howto-modal" class="howto-modal hidden" aria-hidden="true">
+        <div class="howto-backdrop" id="howto-backdrop"></div>
+        <div class="howto-panel" role="dialog" aria-labelledby="howto-title">
+          <header class="howto-head">
+            <h2 id="howto-title">怎么玩</h2>
+            <button type="button" id="btn-howto-close" class="icon-btn" aria-label="关闭">×</button>
+          </header>
+          <div class="howto-body">
+            <section class="howto-sec">
+              <h3>你要做什么</h3>
+              <p>用金币买士兵和防御塔，把他们摆到战场上，挡住一波又一波敌人。一共有 50 波，全部打完就赢了。</p>
+            </section>
+            <section class="howto-sec">
+              <h3>开战前：先整备</h3>
+              <ol>
+                <li><b>商店</b>：花钱买卡牌，买到的直接进入底部编队。</li>
+                <li><b>编队</b>：把卡牌拖到棋盘格子，或点选后再点格子部署；三张同名同星级可以合成升星。</li>
+                <li>准备好后点<strong>开战</strong>。打过第一波后，准备时间大约 30 秒就会自动开战。</li>
+              </ol>
+            </section>
+            <section class="howto-sec">
+              <h3>三种玩法有什么不同</h3>
+              <p><b>军团模式</b>：你从高处看整片战场，摆好兵后开战，士兵会自己走路、自己打架，你主要管买什么、放哪里。</p>
+              <p><b>枪兵模式</b>：你变成一名枪兵走进战场。先用视角把兵放好，开战时自己开枪打怪。阵亡后本视角结束；清完一波会回到整备，继续准备下一波。</p>
+              <p><b>英雄模式</b>：选一名英雄出战（暂无商店编队）。镜头跟随英雄；右键地面移动、右键敌人攻击；Q 跃迁回溯血量、W 范围减速、E 被动闪避、R 禁锢穹顶。清波后约 2.5 秒自动进入下一波。</p>
+            </section>
+            <section class="howto-sec">
+              <h3>战场上要注意</h3>
+              <ul>
+                <li>己方全灭后，剩下的敌人会去攻打<strong>守护水晶</strong>。水晶碎了就输了。</li>
+                <li>每波结束会发金币，用来继续买兵、变强。</li>
+                <li>防御塔不能走动，但火力很猛；每一波上场最多放一座塔。</li>
+                <li>编队里可以把多余的卡牌回收成金币（会少拿一点，操作需再确认一次）。</li>
+              </ul>
+            </section>
+            <section class="howto-sec howto-sec-tip">
+              <h3>小提示</h3>
+              <p>先买几名肉盾挡在前面，再配远程和治疗会比较稳。同名卡多了就赶紧合成升星。选好上面的模式，点进去试玩就行。</p>
+            </section>
+          </div>
+          <footer class="howto-foot">
+            <button type="button" id="btn-howto-ok" class="howto-ok">知道了</button>
+          </footer>
         </div>
       </div>
 
@@ -257,7 +353,7 @@
         </div>
         <div id="fps-build-bar" class="fps-build-bar hidden" aria-label="建造热键栏"></div>
         <div id="fps-build-hint" class="fps-hint fps-build-hint hidden">
-          V 编组 · 1–9 选卡 · E 放置 · 回车开战 · 空格跳跃 · N 商店 · B 背包
+          V 编组 · 1–9 选卡 · E 放置 · 回车开战 · 空格跳跃 · N 商店 · B 编队
         </div>
         <div id="fps-combat-hint" class="fps-hint">WASD 移动 · 空格跳跃 · 鼠标射击 · R 换弹</div>
         <button id="btn-fps-exit" type="button" class="fps-exit-btn hidden" style="display:none" aria-hidden="true">退出化身</button>

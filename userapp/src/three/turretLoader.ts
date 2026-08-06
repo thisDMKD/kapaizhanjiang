@@ -137,6 +137,11 @@ async function getProto(file: string, targetHeight: number): Promise<TurretProto
   return p
 }
 
+/** 仅预热原型缓存，不实例化到场景 */
+export function preloadTurretModel(file: string, targetHeight = 0.82) {
+  return getProto(file, targetHeight)
+}
+
 /** 克隆防御塔：底座固定，yawPivot 可转向 */
 export async function loadTurretInstance(
   file: string,

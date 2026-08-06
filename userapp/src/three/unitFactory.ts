@@ -5,6 +5,22 @@ import { loadCharacterInstance, type CharacterHandle } from './characterLoader'
 import { loadTurretInstance, type TurretHandle } from './turretLoader'
 import { unitCollisionRadius } from '../core/unitCollision'
 
+/** 战场展示缩放（与 UnitView 一致） */
+export function unitModelScale(def: UnitDef): number {
+  if (isTurretDef(def)) return 1
+  if (def.id === 'boss' || def.id === 'boss_final' || def.id === 'dragon_evo') return 1.65
+  if (def.id === 'dragon' || def.id === 'mushroom_king' || def.id === 'blue_demon') return 1.4
+  if (def.role === 'tank' && def.maxHp >= 200) return 1.25
+  return 1
+}
+
+/** 缩略图离屏渲染用的缩放（与 modelThumb 一致） */
+export const MODEL_THUMB_SCALE = 1.25
+
+export function unitTargetHeight(def: UnitDef, scale = unitModelScale(def)): number {
+  return (def.height ?? 1.25) * scale
+}
+
 export function createUnitGeometry(shape: Shape, scale = 1): THREE.BufferGeometry {
   const s = 0.45 * scale
   switch (shape) {
@@ -29,20 +45,26 @@ export function createUnitGeometry(shape: Shape, scale = 1): THREE.BufferGeometr
 }
 
 function addGroundRing(group: THREE.Group, color: number, scale: number, radius: number) {
-  const inner = Math.max(0.12, radius * 0.72)
-  const outer = Math.max(inner + 0.06, radius)
-  const ring = new THREE.Mesh(
-    new THREE.RingGeometry(inner * scale, outer * scale, 32),
-    new THREE.MeshBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.45,
-      side: THREE.DoubleSide,
-    }),
-  )
+  const outer = Math.max(0.18, radius * scale)
+  const inner = Math.max(0.1, outer * 0.78)
+  const mat = new THREE.MeshBasicMaterial({
+    color,
+    transparent: true,
+    opacity: 0.72,
+    side: THREE.FrontSide,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  })
+  const ring = new THREE.Mesh(new THREE.RingGeometry(inner, outer, 48), mat)
   ring.name = 'groundRing'
   ring.rotation.x = -Math.PI / 2
-  ring.position.y = 0.02
+  // 略抬高，避免与棋盘平面/纹理叠影
+  ring.position.y = 0.055
+  ring.renderOrder = 2
+  ring.receiveShadow = false
+  ring.castShadow = false
   group.add(ring)
 }
 

@@ -11,7 +11,7 @@ export interface EnemySkillRuntime {
   enrageFired?: boolean
 }
 
-/** 波次强度：第 1 波 = 1，第 35 波 ≈ 2.36 */
+/** 波次强度：第 1 波 = 1，第 50 波 ≈ 2.96（技能用） */
 export function wavePower(wave: number): number {
   return 1 + Math.max(0, wave - 1) * 0.04
 }

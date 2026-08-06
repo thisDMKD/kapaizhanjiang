@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { BOARD } from '../data/gameData'
+import { BOARD, type BoardLayout } from '../data/gameData'
 import { cellToWorld } from '../core/GameState'
 
 const FADE_KEY = 'baseOpacity'
@@ -121,7 +121,10 @@ function makeArenaFloorTexture(size = 768): THREE.CanvasTexture {
   return tex
 }
 
-export function buildBoard(scene: THREE.Scene): {
+export function buildBoard(
+  scene: THREE.Scene,
+  layout: BoardLayout = BOARD,
+): {
   playerCells: THREE.Mesh[]
   boardGroup: THREE.Group
   /** 放置格 / 垫板 / 描边（战斗中可整体隐藏） */
@@ -134,48 +137,37 @@ export function buildBoard(scene: THREE.Scene): {
   placementLayer.name = 'placementLayer'
   boardGroup.add(placementLayer)
 
-  const { cols, playerRows, enemyRows, cellSize, gapZ } = BOARD
+  const { cols, playerRows, enemyRows, cellSize, gapZ } = layout
   const cellBoxes: {
     mesh: THREE.Mesh
     team: 'player' | 'enemy'
     size: { x: number; y: number; z: number }
   }[] = []
 
-  const floorW = cols * cellSize + 2
-  const floorD = playerRows * cellSize + enemyRows * cellSize + gapZ + 3
+  // 地台仅略大于格子区域，避免棋盘外大片空地
+  const floorW = cols * cellSize + 0.5
+  const floorD = playerRows * cellSize + enemyRows * cellSize + gapZ + 0.55
 
-  // —— 始终可见的地面层 ——
-  const apron = new THREE.Mesh(
-    new THREE.PlaneGeometry(floorW + 10, floorD + 10),
-    new THREE.MeshStandardMaterial({
-      color: 0x101828,
-      roughness: 1,
-      metalness: 0,
-    }),
-  )
-  apron.rotation.x = -Math.PI / 2
-  apron.position.y = -0.02
-  apron.receiveShadow = true
-  boardGroup.add(apron)
-
+  // 棋盘本体略抬，露出科技地台边缘
   const floorMat = new THREE.MeshStandardMaterial({
     map: makeArenaFloorTexture(),
     color: 0xffffff,
-    roughness: 0.82,
-    metalness: 0.18,
+    roughness: 0.9,
+    metalness: 0.06,
   })
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(floorW, floorD), floorMat)
   floor.rotation.x = -Math.PI / 2
+  floor.position.y = 0.02
   floor.receiveShadow = true
   boardGroup.add(floor)
 
-  // 抬高一圈石边框（四条边），战斗时仍可见
+  // 科技金属边框（四条边），战斗时仍可见
   const rimMat = new THREE.MeshStandardMaterial({
-    color: 0x3a4f6a,
-    metalness: 0.35,
-    roughness: 0.5,
-    emissive: 0x0ea5a4,
-    emissiveIntensity: 0.1,
+    color: 0x2a3b55,
+    metalness: 0.55,
+    roughness: 0.38,
+    emissive: 0x0ea5e9,
+    emissiveIntensity: 0.18,
   })
   const rimH = 0.14
   const rimT = 0.22
@@ -189,35 +181,32 @@ export function buildBoard(scene: THREE.Scene): {
   const west = new THREE.Mesh(new THREE.BoxGeometry(rimT, rimH, floorD), rimMat)
   west.position.set(-floorW / 2 - rimT * 0.35, rimY, 0)
   for (const m of [north, south, east, west]) {
-    m.castShadow = true
+    m.castShadow = false
     m.receiveShadow = true
     boardGroup.add(m)
   }
 
-  // 中线常驻微光（不随放置格隐藏）
+  // 中线常驻分隔线：Basic 材质避免光照闪烁，略抬高避免与地板 Z-fighting
   const midGlow = new THREE.Mesh(
-    new THREE.PlaneGeometry(cols * cellSize + 0.4, 0.35),
-    new THREE.MeshStandardMaterial({
-      color: 0xfbbf24,
-      emissive: 0xf59e0b,
-      emissiveIntensity: 0.4,
+    new THREE.PlaneGeometry(cols * cellSize + 0.4, 0.22),
+    new THREE.MeshBasicMaterial({
+      color: 0xd97706,
       transparent: true,
-      opacity: 0.32,
-      roughness: 0.4,
-      metalness: 0.1,
+      opacity: 0.85,
       depthWrite: false,
     }),
   )
   midGlow.rotation.x = -Math.PI / 2
-  midGlow.position.y = 0.02
+  midGlow.position.y = 0.035
+  midGlow.renderOrder = 1
   boardGroup.add(midGlow)
 
   const playerCells: THREE.Mesh[] = []
 
   const playerPadMat = new THREE.MeshStandardMaterial({
     color: 0x1a6b64,
-    metalness: 0.25,
-    roughness: 0.65,
+    metalness: 0.04,
+    roughness: 0.9,
     transparent: true,
     opacity: 0.92,
   })
@@ -226,15 +215,15 @@ export function buildBoard(scene: THREE.Scene): {
     new THREE.BoxGeometry(cols * cellSize + 0.4, 0.08, playerRows * cellSize + 0.4),
     playerPadMat,
   )
-  const playerCenter = cellToWorld((cols - 1) / 2, (playerRows - 1) / 2, 'player')
+  const playerCenter = cellToWorld((cols - 1) / 2, (playerRows - 1) / 2, 'player', layout)
   playerPad.position.set(0, 0.04, playerCenter.y)
   playerPad.receiveShadow = true
   placementLayer.add(playerPad)
 
   const enemyPadMat = new THREE.MeshStandardMaterial({
     color: 0x6b2a2a,
-    metalness: 0.25,
-    roughness: 0.65,
+    metalness: 0.04,
+    roughness: 0.9,
     transparent: true,
     opacity: 0.9,
   })
@@ -243,7 +232,7 @@ export function buildBoard(scene: THREE.Scene): {
     new THREE.BoxGeometry(cols * cellSize + 0.4, 0.08, enemyRows * cellSize + 0.4),
     enemyPadMat,
   )
-  const enemyCenter = cellToWorld((cols - 1) / 2, (enemyRows - 1) / 2, 'enemy')
+  const enemyCenter = cellToWorld((cols - 1) / 2, (enemyRows - 1) / 2, 'enemy', layout)
   enemyPad.position.set(0, 0.04, enemyCenter.y)
   enemyPad.receiveShadow = true
   placementLayer.add(enemyPad)
@@ -252,13 +241,13 @@ export function buildBoard(scene: THREE.Scene): {
 
   for (let row = 0; row < playerRows; row++) {
     for (let col = 0; col < cols; col++) {
-      const pos = cellToWorld(col, row, 'player')
+      const pos = cellToWorld(col, row, 'player', layout)
       const cellMat = new THREE.MeshStandardMaterial({
         color: 0x24584f,
         transparent: true,
         opacity: 0.85,
-        metalness: 0.15,
-        roughness: 0.6,
+        metalness: 0.03,
+        roughness: 0.88,
       })
       stampBaseOpacity(cellMat, 0.85)
       const cell = new THREE.Mesh(new THREE.BoxGeometry(cellW, 0.06, cellW), cellMat)
@@ -286,13 +275,13 @@ export function buildBoard(scene: THREE.Scene): {
 
   for (let row = 0; row < enemyRows; row++) {
     for (let col = 0; col < cols; col++) {
-      const pos = cellToWorld(col, row, 'enemy')
+      const pos = cellToWorld(col, row, 'enemy', layout)
       const cellMat = new THREE.MeshStandardMaterial({
         color: 0x5a2a2a,
         transparent: true,
         opacity: 0.7,
-        metalness: 0.1,
-        roughness: 0.7,
+        metalness: 0.03,
+        roughness: 0.9,
       })
       stampBaseOpacity(cellMat, 0.7)
       const cell = new THREE.Mesh(new THREE.BoxGeometry(cellW, 0.05, cellW), cellMat)

@@ -2,7 +2,7 @@ import * as THREE from 'three'
 import { CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js'
 import type { UnitInstance } from '../core/GameState'
 import { getUnitDef, isTurretDef, starLabel } from '../data/gameData'
-import { createUnitRoot } from './unitFactory'
+import { createUnitRoot, unitModelScale } from './unitFactory'
 import type { CharacterHandle } from './characterLoader'
 import type { TurretHandle } from './turretLoader'
 
@@ -22,6 +22,8 @@ export interface UnitView {
   lastZ: number
   lastAnimTime: number
   moving: boolean
+  /** 英雄连招序号：左右踢/拳轮换 */
+  attackCombo: number
   /** 正在播放死亡 / 沉没，待移除 */
   dying: boolean
   deathElapsed: number
@@ -41,17 +43,23 @@ function aimYaw(unit: UnitInstance): number {
   return unit.team === 'player' ? Math.PI : 0
 }
 
+function shortestAngleDelta(from: number, to: number): number {
+  let d = to - from
+  while (d > Math.PI) d -= Math.PI * 2
+  while (d < -Math.PI) d += Math.PI * 2
+  return d
+}
+
+/** 位移足够大才用速度朝向，避免推挤微抖导致自旋 */
+const VELOCITY_FACE_MIN = 0.05
+/** 移动状态滞后，避免 Run/Idle 抖闪 */
+const MOVE_ENTER = 0.02
+const MOVE_EXIT = 0.008
+
 export function createUnitView(unit: UnitInstance): UnitView {
   const def = getUnitDef(unit.defId)
   const turret = isTurretDef(def)
-  const scale =
-    def.id === 'boss' || def.id === 'boss_final' || def.id === 'dragon_evo'
-      ? 1.65
-      : def.id === 'dragon' || def.id === 'mushroom_king' || def.id === 'blue_demon'
-        ? 1.4
-        : def.role === 'tank' && def.maxHp >= 200 && !turret
-          ? 1.25
-          : 1
+  const scale = unitModelScale(def)
   const hasCharacterModel = !!def.model
   const { root, whenCharacter, whenTurret } = createUnitRoot(def, scale)
   root.position.set(unit.x, 0, unit.y)
@@ -64,6 +72,12 @@ export function createUnitView(unit: UnitInstance): UnitView {
   const wrap = document.createElement('div')
   wrap.className = 'unit-label'
   wrap.innerHTML = `
+    <div class="lock-frame" aria-hidden="true">
+      <span class="lock-corner tl"></span>
+      <span class="lock-corner tr"></span>
+      <span class="lock-corner bl"></span>
+      <span class="lock-corner br"></span>
+    </div>
     <div class="unit-name">${def.name}${star}</div>
     <div class="hp-bar"><div class="hp-fill"></div></div>
   `
@@ -89,6 +103,7 @@ export function createUnitView(unit: UnitInstance): UnitView {
     lastZ: unit.y,
     lastAnimTime: 0,
     moving: false,
+    attackCombo: 0,
     dying: false,
     deathElapsed: 0,
     deathDuration: 1.2,
@@ -180,7 +195,13 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
   const dx = unit.x - view.lastX
   const dz = unit.y - view.lastZ
   const dist = Math.hypot(dx, dz)
-  const moving = dist > 0.002
+  // 滞后判定，避免贴脸推挤时 Run/Idle 来回切
+  let moving = view.moving
+  if (view.moving) {
+    if (dist < MOVE_EXIT) moving = false
+  } else if (dist > MOVE_ENTER) {
+    moving = true
+  }
 
   if (view.isTurret) {
     view.root.position.set(unit.x, 0, unit.y)
@@ -200,28 +221,59 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
     // 人模不 bob，避免脚滑
     view.root.position.set(unit.x, 0, unit.y)
 
-    // 移动朝位移方向；站立则朝向记录的攻击/追击目标
-    if (moving && dist > 0.01) {
-      view.root.rotation.y = Math.atan2(dx, dz)
-    } else if (
+    // 优先用战斗面朝（稳定）；仅大幅位移时才用速度方向
+    const hasFace =
       unit.faceDx != null &&
       unit.faceDz != null &&
       Math.hypot(unit.faceDx, unit.faceDz) > 0.001
-    ) {
-      view.root.rotation.y = Math.atan2(unit.faceDx, unit.faceDz)
+    let targetYaw: number
+    if (hasFace) {
+      targetYaw = Math.atan2(unit.faceDx!, unit.faceDz!)
+    } else if (dist > VELOCITY_FACE_MIN) {
+      targetYaw = Math.atan2(dx, dz)
     } else {
-      view.root.rotation.y = unit.team === 'player' ? Math.PI : 0
+      targetYaw = unit.team === 'player' ? Math.PI : 0
     }
+    const curYaw = view.root.rotation.y
+    view.root.rotation.y = curYaw + shortestAngleDelta(curYaw, targetYaw) * Math.min(1, dt * 10)
 
     if (view.character) {
       view.character.update(dt)
       const cur = view.character.current?.toLowerCase() ?? ''
+      const runScale = unit.animSpeedMul ?? 1
+      const playRun = (fade: number) => {
+        view.character!.play('Run', fade, { timeScale: runScale })
+      }
+      const inAttack =
+        cur.includes('punch') ||
+        cur.includes('kick') ||
+        cur.includes('sword') ||
+        cur.includes('gun_shoot') ||
+        cur.includes('attack')
       if (cur.includes('death')) {
-        // 已在死，由 beginUnitDeath 接管
+        // 死亡由技能接管，不切 Run/Idle
+      } else if (cur.includes('roll') && view.character.isCurrentPlaying()) {
+        // 翻滚进行中
+      } else if (cur.includes('roll')) {
+        // 翻滚已结束但 current 仍停在 roll → 立刻还原移动/待机
+        if (moving) playRun(0.12)
+        else view.character.play('Idle_Gun', 0.12)
+      } else if (inAttack && view.character.isCurrentPlaying()) {
+        // 攻击进行中：若已取消挥击并开始移动，打断攻击切跑步
+        if (moving && !unit.attackSwing) {
+          playRun(0.1)
+        }
+      } else if (inAttack) {
+        // 攻击剪辑已播完但仍停在攻击姿势 → 还原
+        if (moving) playRun(0.12)
+        else view.character.play('Idle_Gun', 0.12)
       } else if (moving && !view.moving) {
-        view.character.play('Run', 0.15)
+        playRun(0.15)
       } else if (!moving && view.moving) {
         view.character.play('Idle_Gun', 0.2)
+      } else if (moving && cur.includes('run')) {
+        // 罩内加速时同步跑步速率；离开罩后恢复 1
+        view.character.setTimeScale(runScale)
       }
     }
   } else {
@@ -253,23 +305,70 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
   }
 }
 
+/** 英雄右键锁定：头顶框 + 脚底环高亮（优先于激怒着色） */
+export function setUnitLockVisual(view: UnitView, locked: boolean, time = 0, enraged = false) {
+  view.label.element.classList.toggle('is-locked', locked)
+  const ring = view.root.getObjectByName('groundRing') as THREE.Mesh | undefined
+  if (!ring?.material || !('color' in ring.material)) return
+  const mat = ring.material as THREE.MeshBasicMaterial
+  if (locked) {
+    mat.color.setHex(0x22d3ee)
+    mat.opacity = 0.55 + 0.35 * (0.5 + 0.5 * Math.sin(time * 6))
+    return
+  }
+  if (enraged) {
+    mat.color.setHex(0xef4444)
+    mat.opacity = 0.75
+    return
+  }
+  try {
+    const def = getUnitDef(view.defId)
+    mat.color.setHex(def.color)
+    mat.opacity = 0.72
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 英雄近战连招：左右踢 / 左右拳轮换 */
+const HERO_MELEE_COMBO = ['kick_left', 'kick_right', 'punch_left', 'punch_right'] as const
+
 /** 攻击时按兵种播对应动作 */
 export function triggerUnitAttackAnim(view: UnitView) {
   if (view.isTurret || !view.character || !view.root.visible || view.dying) return
   let clip = 'attack'
   try {
-    const role = getUnitDef(view.defId).role
-    if (role === 'melee' || role === 'tank') clip = 'sword'
-    else if (role === 'healer') clip = 'interact'
+    const def = getUnitDef(view.defId)
+    if (def.kind === 'hero') {
+      const i = view.attackCombo % HERO_MELEE_COMBO.length
+      clip = HERO_MELEE_COMBO[i]
+      view.attackCombo = i + 1
+    } else if (def.role === 'melee' || def.role === 'tank') {
+      clip = 'sword'
+    } else if (def.role === 'healer') {
+      clip = 'interact'
+    }
   } catch {
     /* ignore */
   }
   const dur = view.character.play(clip, 0.05, { once: true, force: true })
-  const ms = Math.max(280, Math.min(1200, (dur || 0.55) * 1000 * 0.92))
+  const ms = Math.max(320, Math.min(1400, (dur || 0.6) * 1000 * 0.95))
   window.setTimeout(() => {
     if (!view.character || !view.root.visible || view.dying) return
-    if (view.character.current?.toLowerCase().includes('death')) return
-    view.character.play(view.moving ? 'Run' : 'Idle_Gun', 0.15)
+    const cur = view.character.current?.toLowerCase() ?? ''
+    if (cur.includes('death')) return
+    // 若已进入下一段攻击/翻滚，勿强行切回
+    if (view.character.isCurrentPlaying()) {
+      if (
+        cur.includes('punch') ||
+        cur.includes('kick') ||
+        cur.includes('roll') ||
+        cur.includes('sword')
+      ) {
+        return
+      }
+    }
+    view.character.play(view.moving ? 'Run' : 'Idle_Gun', 0.12)
   }, ms)
 }
 

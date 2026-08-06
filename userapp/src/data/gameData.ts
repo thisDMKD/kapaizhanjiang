@@ -269,8 +269,29 @@ export const ENEMY_UNITS: UnitDef[] = [
   e('boss_final', '终焉恶魔', 'tank', 0x991b1b, 800, 34, 0.9, 1.55, 1.25, 'enemy/Demon.glb', 'circle'),
 ]
 
+/** 英雄模式可选武将（当前仅宇航员） */
+export const HERO_CARDS: UnitDef[] = [
+  {
+    id: 'astronaut',
+    name: '宇航员',
+    role: 'melee',
+    shape: 'diamond',
+    color: 0x22d3ee,
+    cost: 0,
+    maxHp: 100,
+    atk: 50,
+    attackInterval: 0.9,
+    range: 1.4,
+    moveSpeed: 2.6,
+    radius: 0.38,
+    height: 1.05,
+    model: 'Astronaut.glb',
+    kind: 'hero',
+  },
+]
+
 const unitMap = new Map<string, UnitDef>(
-  [...PLAYER_CARDS, ...TURRET_CARDS, ...ENEMY_UNITS].map((u) => [u.id, u]),
+  [...PLAYER_CARDS, ...TURRET_CARDS, ...HERO_CARDS, ...ENEMY_UNITS].map((u) => [u.id, u]),
 )
 
 export function getUnitDef(id: string): UnitDef {
@@ -327,7 +348,23 @@ function w(wave: number, goldReward: number, enemies: WaveEnemy[]): WaveDef {
   return { wave, goldReward, enemies }
 }
 
-/** 35 波渐进难度；Boss 波约每 5 波一次 */
+/** 敌方格子上限：列 × 行（超出不会生成） */
+export const ENEMY_SLOT_CAP = 6 * 3
+
+/**
+ * 全波次敌人攻防倍率（血量≈防御）。
+ * 不增加单位数量，只抬高单兵强度。
+ * 第 1 波约 1.18/1.14，第 35 波约 2.2/2.1，第 50 波约 2.65/2.5
+ */
+export function enemyWaveStatMul(wave: number): { hpMul: number; atkMul: number } {
+  const t = Math.max(0, wave - 1)
+  return {
+    hpMul: 1.18 + t * 0.03,
+    atkMul: 1.14 + t * 0.028,
+  }
+}
+
+/** 50 波渐进难度；Boss 波约每 5 波一次。每波总数不超过敌方格子数 */
 export const WAVES: WaveDef[] = [
   w(1, 6, [{ unitId: 'bunny', count: 3 }]),
   w(2, 7, [
@@ -502,22 +539,190 @@ export const WAVES: WaveDef[] = [
     { unitId: 'alpaking_evo', count: 2 },
     { unitId: 'armabee_evo', count: 2 },
   ]),
-  w(35, 40, [
-    { unitId: 'boss_final', count: 1 },
+  w(35, 28, [
+    { unitId: 'boss', count: 1 },
     { unitId: 'dragon_evo', count: 1 },
     { unitId: 'blue_demon', count: 1 },
     { unitId: 'alpaking_evo', count: 2 },
     { unitId: 'ghost_skull', count: 2 },
   ]),
+  // —— 36–50：精锐加压，数量仍控制在格子内 ——
+  w(36, 22, [
+    { unitId: 'goleling_evo', count: 2 },
+    { unitId: 'glub_evo', count: 2 },
+    { unitId: 'armabee_evo', count: 2 },
+    { unitId: 'alien', count: 2 },
+  ]),
+  w(37, 23, [
+    { unitId: 'mushroom_king', count: 1 },
+    { unitId: 'monkroose', count: 2 },
+    { unitId: 'alpaking_evo', count: 2 },
+    { unitId: 'hywirl', count: 2 },
+  ]),
+  w(38, 24, [
+    { unitId: 'dragon', count: 1 },
+    { unitId: 'blue_demon', count: 1 },
+    { unitId: 'mushnub_evo', count: 2 },
+    { unitId: 'ghost_skull', count: 3 },
+  ]),
+  w(39, 24, [
+    { unitId: 'dragon_evo', count: 1 },
+    { unitId: 'goleling_evo', count: 2 },
+    { unitId: 'armabee_evo', count: 2 },
+    { unitId: 'alpaking_evo', count: 2 },
+  ]),
+  w(40, 32, [
+    { unitId: 'boss', count: 1 },
+    { unitId: 'dragon_evo', count: 1 },
+    { unitId: 'blue_demon', count: 1 },
+    { unitId: 'monkroose', count: 2 },
+    { unitId: 'alien', count: 2 },
+  ]),
+  w(41, 26, [
+    { unitId: 'mushroom_king', count: 1 },
+    { unitId: 'glub_evo', count: 2 },
+    { unitId: 'spiky_blob', count: 2 },
+    { unitId: 'alpaking_evo', count: 2 },
+  ]),
+  w(42, 27, [
+    { unitId: 'dragon_evo', count: 1 },
+    { unitId: 'goleling_evo', count: 2 },
+    { unitId: 'armabee_evo', count: 3 },
+    { unitId: 'ghost_skull', count: 2 },
+  ]),
+  w(43, 28, [
+    { unitId: 'blue_demon', count: 2 },
+    { unitId: 'monkroose', count: 2 },
+    { unitId: 'alpaking_evo', count: 2 },
+    { unitId: 'hywirl', count: 2 },
+  ]),
+  w(44, 28, [
+    { unitId: 'dragon_evo', count: 1 },
+    { unitId: 'mushroom_king', count: 1 },
+    { unitId: 'goleling_evo', count: 2 },
+    { unitId: 'armabee_evo', count: 2 },
+    { unitId: 'alien', count: 2 },
+  ]),
+  w(45, 36, [
+    { unitId: 'boss', count: 1 },
+    { unitId: 'dragon_evo', count: 1 },
+    { unitId: 'blue_demon', count: 2 },
+    { unitId: 'alpaking_evo', count: 2 },
+    { unitId: 'ghost_skull', count: 2 },
+  ]),
+  w(46, 30, [
+    { unitId: 'dragon_evo', count: 1 },
+    { unitId: 'goleling_evo', count: 2 },
+    { unitId: 'glub_evo', count: 2 },
+    { unitId: 'monkroose', count: 2 },
+    { unitId: 'armabee_evo', count: 2 },
+  ]),
+  w(47, 31, [
+    { unitId: 'mushroom_king', count: 1 },
+    { unitId: 'blue_demon', count: 2 },
+    { unitId: 'alpaking_evo', count: 2 },
+    { unitId: 'hywirl', count: 3 },
+  ]),
+  w(48, 32, [
+    { unitId: 'dragon_evo', count: 2 },
+    { unitId: 'goleling_evo', count: 2 },
+    { unitId: 'armabee_evo', count: 2 },
+    { unitId: 'alien', count: 2 },
+  ]),
+  w(49, 34, [
+    { unitId: 'boss', count: 1 },
+    { unitId: 'dragon_evo', count: 1 },
+    { unitId: 'mushroom_king', count: 1 },
+    { unitId: 'blue_demon', count: 1 },
+    { unitId: 'alpaking_evo', count: 2 },
+    { unitId: 'ghost_skull', count: 2 },
+  ]),
+  w(50, 50, [
+    { unitId: 'boss_final', count: 1 },
+    { unitId: 'dragon_evo', count: 1 },
+    { unitId: 'blue_demon', count: 2 },
+    { unitId: 'goleling_evo', count: 2 },
+    { unitId: 'alpaking_evo', count: 2 },
+    { unitId: 'armabee_evo', count: 2 },
+  ]),
 ]
 
 /** x / y 为棋盘平面坐标，渲染时映射到 Three.js 的 (x, height, y→z) */
-export const BOARD = {
+export type BoardLayout = {
+  cols: number
+  playerRows: number
+  enemyRows: number
+  cellSize: number
+  gapZ: number
+}
+
+export const BOARD: BoardLayout = {
   cols: 6,
   playerRows: 3,
   enemyRows: 3,
   cellSize: 1.4,
   gapZ: 1.6,
+}
+
+/** 英雄模式：9×9（南 4 行己方 + 北 5 行敌方） */
+export const HERO_BOARD: BoardLayout = {
+  cols: 9,
+  playerRows: 4,
+  enemyRows: 5,
+  cellSize: 1.4,
+  gapZ: 0.6,
+}
+
+/** 英雄技能参数 */
+export const HERO_SKILLS = {
+  /** 被动闪避 */
+  dodgeChance: 0.5,
+  /** 每秒回血 */
+  regenPerSec: 5,
+  /** 技能/特效主色（青色） */
+  color: 0x22d3ee,
+  colorSoft: 0x67e8f9,
+  colorDeep: 0x0e7490,
+  q: {
+    key: 'KeyQ',
+    label: '回溯跃迁',
+    distance: 5,
+    cooldown: 5,
+    /** 翻滚位移时长（秒） */
+    duration: 0.5,
+    /** 血量采样回溯窗口（秒） */
+    hpRewindSec: 2,
+  },
+  w: {
+    key: 'KeyW',
+    label: '迟滞力场',
+    /** 与 R 同范围 */
+    radius: 5.5,
+    slowMul: 0.4,
+    duration: 3.5,
+    cooldown: 8,
+  },
+  e: {
+    key: 'KeyE',
+    label: '闪避',
+    passive: true as const,
+  },
+  r: {
+    key: 'KeyR',
+    label: '禁锢穹顶',
+    /** 瞄准/罩体半径（世界单位，落在 4～7） */
+    radius: 5.5,
+    duration: 5,
+    cooldown: 18,
+    /** 半球竖直压扁（1=正半球）；底边贴地，只把顶压矮 */
+    domeHeight: 0.88,
+    /** 英雄在罩内移速倍率（加快 1 倍 → 2） */
+    insideMoveSpeedMul: 2,
+    /** 英雄在罩内技能冷却流逝倍率（加快 0.5 倍 → 1.5） */
+    insideCooldownRateMul: 1.5,
+  },
+  /** 波间自动开战间隔（秒） */
+  intermissionSec: 2.5,
 } as const
 
 /** FPS 化身（枪兵） */
@@ -551,13 +756,14 @@ export const MAX_WAVE = WAVES.length
 /** 编队总名额：手牌 + 上场单位合计上限（不含临时枪兵化身） */
 export const MAX_LOADOUT = 7
 /** 首次开战后，准备阶段自动开战倒计时（秒） */
-export const PREP_COUNTDOWN_SEC = 18
+export const PREP_COUNTDOWN_SEC = 30
 
-/** 水晶防守区：同场景偏移，圆心与半径 */
+/** 水晶防守区：置于玩家半场后方（+Z），与棋盘拉开距离 */
 export const CRYSTAL_ZONE = {
-  originX: 28,
-  originZ: 0,
-  radius: 7.5,
+  originX: 0,
+  /** 棋盘外缘约 z≈6.5；圆心再往后，防守区不贴盘 */
+  originZ: 34,
+  radius: 5.5,
   wallHeight: 1.2,
 } as const
 

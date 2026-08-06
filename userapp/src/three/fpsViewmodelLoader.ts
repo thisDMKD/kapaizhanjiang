@@ -98,6 +98,11 @@ export type FpsViewmodelHandle = {
   dispose: () => void
 }
 
+/** 仅预热 FPS 枪械原型缓存 */
+export function preloadFpsViewmodel() {
+  return getProto()
+}
+
 /** 加载 FPS 手臂枪械 viewmodel（挂到已加入 scene 的相机下） */
 export async function loadFpsViewmodel(): Promise<FpsViewmodelHandle> {
   const p = await getProto()
@@ -196,10 +201,17 @@ export async function loadFpsViewmodel(): Promise<FpsViewmodelHandle> {
 
   const fill = new THREE.PointLight(0xffffff, 2.4, 4, 1)
   fill.position.set(0.05, 0.18, 0.2)
+  // 仅照亮枪模层，避免点光随镜头扫过棋盘/单位
+  fill.layers.set(1)
   root.add(fill)
   const rim = new THREE.PointLight(0xd0e4ff, 0.85, 3.5, 1)
   rim.position.set(-0.2, 0.08, 0.05)
+  rim.layers.set(1)
   root.add(rim)
+
+  root.traverse((obj) => {
+    obj.layers.set(1)
+  })
 
   const muzzleWorld = new THREE.Vector3()
 

@@ -46,6 +46,39 @@ function normalizeTemplate(scene: THREE.Object3D, targetHeight: number): number 
   return s
 }
 
+/** 贴地阴影盘 / 选中圈等扁平透明网格 */
+function isFootDecal(mesh: THREE.Mesh): boolean {
+  // 蒙皮角色主体绝不是贴花（如 Chicken_Blob / Green_Blob 会误匹配 blob）
+  if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) return false
+
+  if (/(^|[_-\s])(shadow|decal|groundshadow|aura)([_-\s]|$)/i.test(mesh.name)) {
+    return true
+  }
+  // 仅匹配独立阴影 blob，避免误伤 *\_Blob 身体网格
+  if (/(^|[_-\s])(shadow[_-\s]?blob|blob[_-\s]?shadow)([_-\s]|$)/i.test(mesh.name)) {
+    return true
+  }
+
+  const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+  const looksDecal = mats.some((m) => {
+    if (!m) return false
+    const mat = m as THREE.MeshStandardMaterial
+    const matName = (mat.name || '').toLowerCase()
+    if (/(shadow|decal)/.test(matName)) return true
+    return mat.transparent && mat.opacity < 0.9
+  })
+  if (!looksDecal) return false
+
+  mesh.geometry.computeBoundingBox()
+  const bb = mesh.geometry.boundingBox
+  if (!bb) return false
+  const size = new THREE.Vector3()
+  bb.getSize(size)
+  const flat = size.y < Math.max(size.x, size.z) * 0.12
+  const wide = Math.max(size.x, size.z) > 0.0005
+  return flat && wide
+}
+
 async function getProto(file: string, targetHeight: number): Promise<CharacterProto> {
   const key = `${file}@${targetHeight.toFixed(3)}`
   let proto = cache.get(key)
@@ -59,6 +92,12 @@ async function getProto(file: string, targetHeight: number): Promise<CharacterPr
         if (obj instanceof THREE.Mesh) {
           obj.castShadow = true
           obj.receiveShadow = true
+          // 去掉模型自带的贴地阴影圆盘 / 透明贴花，避免叠在我方光环上
+          if (isFootDecal(obj)) {
+            obj.visible = false
+            obj.castShadow = false
+            obj.receiveShadow = false
+          }
         }
       })
       const scale = normalizeTemplate(template, targetHeight)
@@ -76,11 +115,20 @@ async function getProto(file: string, targetHeight: number): Promise<CharacterPr
   return p
 }
 
+/** 仅预热原型缓存，不实例化到场景 */
+export function preloadCharacterModel(file: string, targetHeight = 1.35) {
+  return getProto(file, targetHeight)
+}
+
 export type CharacterPlayOpts = {
   /** 播完一次停在末帧（攻击用） */
   once?: boolean
   /** 同名动画也强制重播 */
   force?: boolean
+  /** 播放速率，默认 1；>1 加速 */
+  timeScale?: number
+  /** 若指定，按 clip 时长自动算 timeScale，使整段播完约等于该秒数 */
+  matchDuration?: number
 }
 
 export type CharacterHandle = {
@@ -89,6 +137,10 @@ export type CharacterHandle = {
   play: (nameSubstring: string, fadeSeconds?: number, opts?: CharacterPlayOpts) => number
   /** 解析到的攻击动画时长（秒）；无则 0 */
   attackDuration: () => number
+  /** 当前动作是否仍在播放（once+clamp 结束后为 false） */
+  isCurrentPlaying: () => boolean
+  /** 调整当前动作播放速率（跑步加速等） */
+  setTimeScale: (scale: number) => void
   update: (dt: number) => void
   current: string | null
 }
@@ -136,6 +188,12 @@ export async function loadCharacterInstance(
       gun_shoot: ['Gun_Shoot', 'Punch', 'Bite_Front', 'Headbutt', 'Weapon', 'Sword_Slash'],
       hit: ['HitRecieve', 'HitRecieve_2', 'HitReact'],
       death: ['Death', 'Die', 'Dying', 'Dead'],
+      roll: ['Roll', 'Dodge', 'Dive', 'Jump'],
+      /** 英雄近战连招（精确优先） */
+      kick_left: ['Kick_Left'],
+      kick_right: ['Kick_Right'],
+      punch_left: ['Punch_Left'],
+      punch_right: ['Punch_Right'],
     }
     const hints = aliases[key] ?? [nameSubstring]
     for (const h of hints) {
@@ -158,6 +216,11 @@ export async function loadCharacterInstance(
     next.reset()
     next.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, once ? 1 : Infinity)
     next.clampWhenFinished = once
+    let scale = opts?.timeScale ?? 1
+    if (opts?.matchDuration && opts.matchDuration > 0.01 && clip.duration > 0.01) {
+      scale = clip.duration / opts.matchDuration
+    }
+    next.timeScale = scale
     next.setEffectiveWeight(1).fadeIn(fadeSeconds).play()
     if (current && current !== clip.name) {
       const prev = actions.get(current)
@@ -165,7 +228,7 @@ export async function loadCharacterInstance(
     }
     current = clip.name
     handle.current = current
-    return clip.duration
+    return clip.duration / scale
   }
 
   const handle: CharacterHandle = {
@@ -173,6 +236,16 @@ export async function loadCharacterInstance(
     mixer,
     play,
     attackDuration: () => resolveClip('attack')?.duration ?? 0,
+    isCurrentPlaying: () => {
+      if (!current) return false
+      const a = actions.get(current)
+      return !!a && a.isRunning()
+    },
+    setTimeScale: (scale: number) => {
+      if (!current) return
+      const a = actions.get(current)
+      if (a) a.timeScale = scale
+    },
     update: (dt: number) => {
       mixer.update(dt)
     },

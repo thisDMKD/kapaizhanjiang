@@ -12,7 +12,7 @@
     "electron:dev": "concurrently -k \"vite\" \"wait-on http://localhost:5159 && electron .\"",
     "pack": "npm run build && electron-builder --win portable"
   },
-  "devDependencies": {
+  "devDependencies ": {
     "@types/three": "^0.185.4",
     "concurrently": "^9.1.2",
     "electron": "^34.2.0",

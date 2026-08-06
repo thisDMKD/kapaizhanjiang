@@ -1,15 +1,32 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { CSS2DObject, CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer.js'
-import { GameState, cellToWorld, type CombatEvent, type Phase, type BackpackCard, type PlayMode } from '../core/GameState'
-import { BOARD, getUnitDef, isTurretDef, starLabel, statsAtStar, unitKindLabel, CRYSTAL_ZONE, CRYSTAL_DEF, MAX_LOADOUT } from '../data/gameData'
+import { GameState, cellToWorld, getActiveBoard, type CombatEvent, type Phase, type BackpackCard, type PlayMode } from '../core/GameState'
+import {
+  BOARD,
+  HERO_BOARD,
+  HERO_CARDS,
+  HERO_SKILLS,
+  getUnitDef,
+  isTurretDef,
+  starLabel,
+  statsAtStar,
+  unitKindLabel,
+  CRYSTAL_ZONE,
+  CRYSTAL_DEF,
+  MAX_LOADOUT,
+  type BoardLayout,
+  type StarLevel,
+} from '../data/gameData'
 import { TURRET_SKILL_BY_ID, TURRET_SKILL_DESC, TURRET_SKILL_LABEL } from '../data/turretSkills'
 import { sound } from '../audio/Sound'
 import { playFuseAnimation } from '../ui/FuseAnim'
 import { applyPlacementLayerFade, buildBoard } from './board'
+import { buildTechArena, type ArenaDecor } from './arenaDecor'
 import { buildCrystalZone } from './crystalZone'
 import { CombatFx } from './CombatFx'
 import { ShopPreview } from './ShopPreview'
+import { applyModelThumb, prefetchModelThumbs } from './modelThumb'
 import {
   createEdgeFlowMaterial,
   createFlowEdges,
@@ -23,9 +40,13 @@ import {
   triggerUnitAttackAnim,
   beginUnitDeath,
   tickUnitDeath,
+  setUnitLockVisual,
   type UnitView,
 } from './UnitView'
 import { FpsController } from './FpsController'
+import { createHeroAimRing, createHeroCageMesh, type HeroCageHandle } from './heroCage'
+import { createHeroLockOnMarker, type HeroLockOnHandle } from './heroLockOn'
+import { unitCollisionRadius } from '../core/unitCollision'
 
 const CAM_DEFAULT_POS = new THREE.Vector3(0, 11, 14)
 const CAM_DEFAULT_LOOK = new THREE.Vector3(0, 0, 0)
@@ -33,15 +54,17 @@ const CAM_DEFAULT_UP = new THREE.Vector3(0, 1, 0)
 
 function crystalCameraPose() {
   const { originX, originZ, radius } = CRYSTAL_ZONE
+  // 从更后方俯看水晶，棋盘在远端（-Z）
   return {
-    pos: new THREE.Vector3(originX, 16, originZ + radius * 0.85),
-    look: new THREE.Vector3(originX, 0.5, originZ),
+    pos: new THREE.Vector3(originX, 14, originZ + radius * 1.05),
+    look: new THREE.Vector3(originX, 0.4, originZ - radius * 0.15),
     up: CAM_DEFAULT_UP.clone(),
   }
 }
 
 function playerBoardCenterZ() {
-  const mid = cellToWorld((BOARD.cols - 1) / 2, (BOARD.playerRows - 1) / 2, 'player')
+  const board = getActiveBoard()
+  const mid = cellToWorld((board.cols - 1) / 2, (board.playerRows - 1) / 2, 'player')
   return mid.y
 }
 
@@ -68,6 +91,8 @@ export class GameApp {
   private clock = new THREE.Clock()
   private unitViews = new Map<string, UnitView>()
   private playerCells: THREE.Mesh[] = []
+  private boardGroup: THREE.Group | null = null
+  private boardLayout: BoardLayout = BOARD
   private placementLayer: THREE.Group | null = null
   /** 放置方格显隐过渡 0=隐藏 1=显示 */
   private placementFade = 1
@@ -86,8 +111,22 @@ export class GameApp {
   private fx: CombatFx
   private shopPreview = new ShopPreview()
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
+  private groundHit = new THREE.Vector3()
+  private heroCageHandle: HeroCageHandle | null = null
+  private heroAimRing: THREE.Group | null = null
+  private heroLockOn: HeroLockOnHandle | null = null
+  private heroFollow = false
+  private heroCamOffset = new THREE.Vector3(0, 9.5, 11)
   private dragUid: string | null = null
   private dragMoved = false
+  /** 编队卡拖到棋盘部署 */
+  private cardDragId: string | null = null
+  private cardDragMoved = false
+  private cardDragStartX = 0
+  private cardDragStartY = 0
+  private cardDragPointerId: number | null = null
+  private cardDragGhost: HTMLElement | null = null
+  private static readonly CARD_DRAG_THRESH = 10
   private highlight: THREE.Mesh | null = null
   private hitSoundCooldown = 0
   /** 回合结束流光叠加（平时隐藏，不改原场景） */
@@ -97,6 +136,7 @@ export class GameApp {
   private edgeFlowT = 0
   private waveEndFlowLeft = 0
   private static readonly WAVE_END_FLOW_SEC = 4.5
+  private arenaDecor: ArenaDecor | null = null
   private selectedLoadoutId: string | null = null
   private ctxTargetUid: string | null = null
   private ctxTargetCardId: string | null = null
@@ -106,7 +146,10 @@ export class GameApp {
   private shopCategory: 'heroes' | 'turrets' = 'heroes'
   private fusing = false
   private combatPreviewOpen = false
+  /** 启动资源未就绪时不显示首页 */
+  private homeUnlocked = false
   private crystalRoot: THREE.Group | null = null
+  private crystalZoneGroup: THREE.Group | null = null
   private crystalHpFill: HTMLDivElement | null = null
   private deployCameraActive = false
   private crystalCameraActive = false
@@ -159,9 +202,6 @@ export class GameApp {
     backpackModal: document.getElementById('backpack-modal')!,
     backpackBackdrop: document.getElementById('backpack-backdrop')!,
     backpackCount: document.getElementById('backpack-count')!,
-    stashList: document.getElementById('stash-list')!,
-    stashEmpty: document.getElementById('stash-empty')!,
-    stashCount: document.getElementById('stash-count')!,
     loadoutCfgList: document.getElementById('loadout-cfg-list')!,
     loadoutCfgEmpty: document.getElementById('loadout-cfg-empty')!,
     loadoutCfgCount: document.getElementById('loadout-cfg-count')!,
@@ -175,6 +215,7 @@ export class GameApp {
     btnShopClose: document.getElementById('btn-shop-close')!,
     btnBackpack: document.getElementById('btn-backpack')!,
     btnBackpackClose: document.getElementById('btn-backpack-close')!,
+    btnQuickFuse: document.getElementById('btn-quick-fuse') as HTMLButtonElement,
     backpackEmptyTip: document.getElementById('backpack-empty-tip')!,
     btnRestart: document.getElementById('btn-restart')!,
     btnMute: document.getElementById('btn-mute')!,
@@ -194,6 +235,16 @@ export class GameApp {
     homeScreen: document.getElementById('home-screen')!,
     btnModeLegion: document.getElementById('btn-mode-legion')!,
     btnModeGunner: document.getElementById('btn-mode-gunner')!,
+    btnModeHero: document.getElementById('btn-mode-hero')!,
+    heroPick: document.getElementById('hero-pick')!,
+    heroPickList: document.getElementById('hero-pick-list')!,
+    btnHeroPickBack: document.getElementById('btn-hero-pick-back')!,
+    heroSkillBar: document.getElementById('hero-skill-bar')!,
+    btnHowToPlay: document.getElementById('btn-how-to-play')!,
+    howtoModal: document.getElementById('howto-modal')!,
+    howtoBackdrop: document.getElementById('howto-backdrop')!,
+    btnHowtoClose: document.getElementById('btn-howto-close')!,
+    btnHowtoOk: document.getElementById('btn-howto-ok')!,
     endScreen: document.getElementById('end-screen')!,
     endEyebrow: document.getElementById('end-eyebrow')!,
     endTitle: document.getElementById('end-title')!,
@@ -222,6 +273,8 @@ export class GameApp {
     this.camera.position.set(0, 11, 14)
     // 必须加入场景，否则挂在相机下的 FPS viewmodel 不会被渲染
     this.scene.add(this.camera)
+    // layer1：仅 FPS 枪模及其专用灯光，避免枪灯跟着镜头照亮棋盘
+    this.camera.layers.enable(1)
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
@@ -229,8 +282,8 @@ export class GameApp {
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.35
-    this.renderer.setClearColor(0x152033)
+    this.renderer.toneMappingExposure = 1.2
+    this.renderer.setClearColor(0x0c1830)
     container.appendChild(this.renderer.domElement)
 
     this.labelRenderer = new CSS2DRenderer()
@@ -261,13 +314,13 @@ export class GameApp {
     this.fps = new FpsController(this.camera, this.renderer.domElement, this.state)
     this.fps.bind()
     const pillarMeshes = this.setupLights()
-    const { playerCells, cellBoxes, placementLayer } = buildBoard(this.scene)
-    this.playerCells = playerCells
-    this.placementLayer = placementLayer
-    this.installWaveEndFlowOverlays(cellBoxes, pillarMeshes)
-    buildCrystalZone(this.scene)
+    this.mountBoard(BOARD, pillarMeshes)
+    this.crystalZoneGroup = buildCrystalZone(this.scene).group
+    this.crystalZoneGroup.visible = false
     this.createCrystalView()
     this.createHighlight()
+    this.heroAimRing = createHeroAimRing()
+    this.scene.add(this.heroAimRing)
 
     this.bindUi()
     this.shopPreview.bind(this.el.shopDetailCanvas)
@@ -293,6 +346,20 @@ export class GameApp {
     this.el.btnPossess.addEventListener('click', () => this.onPossessClick())
     this.el.btnModeLegion.addEventListener('click', () => this.startPlayMode('legion'))
     this.el.btnModeGunner.addEventListener('click', () => this.startPlayMode('gunner'))
+    this.el.btnModeHero.addEventListener('click', () => this.startPlayMode('hero'))
+    this.el.btnHeroPickBack.addEventListener('click', () => this.returnToHomeFromEnd())
+    this.el.heroSkillBar.querySelectorAll<HTMLButtonElement>('.hero-skill[data-skill]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const skill = btn.dataset.skill
+        if (skill === 'q') this.tryHeroQ()
+        else if (skill === 'w') this.tryHeroW()
+        else if (skill === 'r') this.tryHeroRKey()
+      })
+    })
+    this.el.btnHowToPlay.addEventListener('click', () => this.openHowToPlay())
+    this.el.btnHowtoClose.addEventListener('click', () => this.closeHowToPlay())
+    this.el.btnHowtoOk.addEventListener('click', () => this.closeHowToPlay())
+    this.el.howtoBackdrop.addEventListener('click', () => this.closeHowToPlay())
     this.el.btnFpsExit.classList.add('hidden')
     this.el.btnFpsExit.style.display = 'none'
     this.el.btnFpsNext.addEventListener('click', () => this.onFpsNextRound())
@@ -309,12 +376,28 @@ export class GameApp {
     this.animate()
   }
 
+  /** 启动预加载完成后解锁首页 */
+  unlockHome() {
+    this.homeUnlocked = true
+    this.refreshUi()
+  }
+
   /** 强制显示系统鼠标（退出指针锁） */
   private ensureCursorVisible() {
     this.fps.unlockPointer()
     if (document.pointerLockElement) {
       document.exitPointerLock()
     }
+  }
+
+  private openHowToPlay() {
+    this.el.howtoModal.classList.remove('hidden')
+    this.el.howtoModal.setAttribute('aria-hidden', 'false')
+  }
+
+  private closeHowToPlay() {
+    this.el.howtoModal.classList.add('hidden')
+    this.el.howtoModal.setAttribute('aria-hidden', 'true')
   }
 
   /** 对局中主动回主菜单：先开确认层，避免误触 */
@@ -350,8 +433,13 @@ export class GameApp {
     this.closeBackpack({ skipRelock: true })
     this.hideFpsWaveClearModal()
     this.hideEndScreen()
+    this.cancelCardDrag()
     this.fx.clear()
     this.clearUnits()
+    this.clearHeroFx()
+    this.closeHeroPick()
+    this.heroFollow = false
+    this.controls.enabled = true
     this.selectedLoadoutId = null
     this.combatPreviewOpen = false
     this.setCrystalCamera(false)
@@ -359,6 +447,7 @@ export class GameApp {
     this.combatIntroHold = false
     this.hideCombatIntro()
     this.state.returnToMenu()
+    this.ensureBoardForMode(null)
     this.refreshUi()
     this.syncUnits(0)
     this.syncCrystalView(0)
@@ -370,25 +459,301 @@ export class GameApp {
     this.closeShop()
     this.closeBackpack()
     this.hideFpsWaveClearModal()
+    this.cancelCardDrag()
     if (this.fpsMode) this.leaveFps('phase')
     this.fx.clear()
     this.clearUnits()
+    this.clearHeroFx()
     this.selectedLoadoutId = null
     this.combatPreviewOpen = false
     this.setCrystalCamera(false)
     this.setDeployCamera(false)
+    this.heroFollow = false
 
     this.state.startFromMenu(mode)
+    this.ensureBoardForMode(mode)
     this.refreshUi()
     this.syncUnits(0)
     this.syncCrystalView(0)
 
     if (mode === 'gunner') {
       this.onPossessClick()
+    } else if (mode === 'hero') {
+      this.openHeroPick()
+      sound.play('drop')
+      this.showToast(this.state.message)
     } else {
       sound.play('drop')
       this.showToast(this.state.message)
     }
+  }
+
+  private ensureBoardForMode(mode: PlayMode | null) {
+    const layout = mode === 'hero' ? HERO_BOARD : BOARD
+    if (this.boardLayout === layout && this.boardGroup) return
+    this.mountBoard(layout, this.arenaDecor?.flowPillars ?? [])
+  }
+
+  private mountBoard(layout: BoardLayout, pillars: THREE.Mesh[]) {
+    if (this.boardGroup) {
+      this.scene.remove(this.boardGroup)
+      this.boardGroup.traverse((obj) => {
+        const mesh = obj as THREE.Mesh
+        if (mesh.geometry) mesh.geometry.dispose()
+        const mat = mesh.material
+        if (mat) {
+          const list = Array.isArray(mat) ? mat : [mat]
+          for (const m of list) m.dispose()
+        }
+      })
+      this.boardGroup = null
+    }
+    for (const o of this.edgeFlowOverlays) {
+      o.parent?.remove(o)
+      o.geometry.dispose()
+    }
+    this.edgeFlowOverlays = []
+    for (const m of this.edgeFlowMats) m.dispose()
+    this.edgeFlowMats = []
+
+    const { playerCells, boardGroup, cellBoxes, placementLayer } = buildBoard(this.scene, layout)
+    this.boardGroup = boardGroup
+    this.playerCells = playerCells
+    this.placementLayer = placementLayer
+    this.boardLayout = layout
+    this.placementFade = 1
+    this.placementFadeTarget = 1
+    applyPlacementLayerFade(placementLayer, 1)
+    this.installWaveEndFlowOverlays(cellBoxes, pillars)
+  }
+
+  private openHeroPick() {
+    this.renderHeroPickList()
+    this.el.heroPick.classList.remove('hidden')
+    this.el.heroPick.setAttribute('aria-hidden', 'false')
+    this.el.homeScreen.classList.add('hidden')
+  }
+
+  private closeHeroPick() {
+    this.el.heroPick.classList.add('hidden')
+    this.el.heroPick.setAttribute('aria-hidden', 'true')
+  }
+
+  private renderHeroPickList() {
+    this.el.heroPickList.innerHTML = ''
+    for (const def of HERO_CARDS) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'hero-pick-card'
+      btn.innerHTML = `
+        <span class="hero-pick-avatar">${def.name.slice(0, 1)}</span>
+        <span class="hero-pick-meta">
+          <strong>${def.name}</strong>
+          <small>HP ${def.maxHp} · ATK ${def.atk} · 回血 ${HERO_SKILLS.regenPerSec}/s</small>
+        </span>
+      `
+      btn.addEventListener('click', () => this.confirmHeroPick(def.id))
+      this.el.heroPickList.appendChild(btn)
+    }
+  }
+
+  private confirmHeroPick(defId: string) {
+    this.closeHeroPick()
+    if (!this.state.startHeroRun(defId)) {
+      this.showToast(this.state.message || '无法出战')
+      this.returnToHomeFromEnd()
+      return
+    }
+    this.heroFollow = true
+    this.controls.enabled = false
+    this.syncOrbitMouseButtons()
+    sound.play('fight')
+    this.onCombatStarted()
+    this.refreshUi()
+    this.syncUnits(0)
+    this.showToast(this.state.message)
+  }
+
+  private clearHeroFx() {
+    this.state.cancelHeroRAim()
+    if (this.heroCageHandle) {
+      this.scene.remove(this.heroCageHandle.root)
+      this.heroCageHandle.dispose()
+      this.heroCageHandle = null
+    }
+    if (this.heroAimRing) this.heroAimRing.visible = false
+    this.hideHeroLockOn()
+  }
+
+  private hideHeroLockOn() {
+    if (this.heroLockOn) this.heroLockOn.root.visible = false
+  }
+
+  private ensureHeroLockOn(): HeroLockOnHandle {
+    if (!this.heroLockOn) {
+      this.heroLockOn = createHeroLockOnMarker()
+      this.scene.add(this.heroLockOn.root)
+    }
+    return this.heroLockOn
+  }
+
+  private syncHeroLockOn(time: number, dt: number) {
+    const uid = this.state.playMode === 'hero' ? this.state.heroAttackUid : null
+    if (!uid) {
+      this.hideHeroLockOn()
+      return
+    }
+    const foe = this.state.enemyUnits.find((e) => e.uid === uid && e.hp > 0)
+    if (!foe) {
+      this.hideHeroLockOn()
+      return
+    }
+    const handle = this.ensureHeroLockOn()
+    let radius = 0.55
+    try {
+      radius = unitCollisionRadius(getUnitDef(foe.defId)) + 0.2
+    } catch {
+      /* ignore */
+    }
+    handle.setTarget(foe.x, foe.y, radius)
+    handle.update(time, dt)
+  }
+
+  private syncHeroCageVisual() {
+    const cage = this.state.heroCage
+    if (!cage) {
+      // 技能逻辑已结束：走 0.3s 淡出，勿立刻销毁
+      if (this.heroCageHandle && !this.heroCageHandle.isFadingOut()) {
+        this.heroCageHandle.beginFadeOut()
+      }
+      return
+    }
+    // 新罩生成时若旧罩仍在淡出，先清掉再重建
+    if (this.heroCageHandle?.isFadingOut()) {
+      this.scene.remove(this.heroCageHandle.root)
+      this.heroCageHandle.dispose()
+      this.heroCageHandle = null
+    }
+    if (!this.heroCageHandle) {
+      try {
+        this.heroCageHandle = createHeroCageMesh(cage.radius)
+        this.scene.add(this.heroCageHandle.root)
+      } catch (err) {
+        console.error('[heroCage] create failed', err)
+        return
+      }
+    }
+    this.heroCageHandle.root.position.set(cage.x, 0, cage.y)
+  }
+
+  private syncHeroAimRing() {
+    if (!this.heroAimRing) return
+    const aiming = this.state.heroAimingR && this.state.phase === 'combat'
+    this.heroAimRing.visible = aiming
+    if (!aiming) return
+    if (this.raycaster.ray.intersectPlane(this.groundPlane, this.groundHit)) {
+      this.heroAimRing.position.set(this.groundHit.x, 0, this.groundHit.z)
+    }
+  }
+
+  private updateHeroFollowCamera() {
+    const hero = this.state.heroUnit
+    if (!hero || hero.hp <= 0) return
+    const target = new THREE.Vector3(hero.x, 0.6, hero.y)
+    const desired = target.clone().add(this.heroCamOffset)
+    this.camera.position.lerp(desired, 0.12)
+    this.controls.target.lerp(target, 0.12)
+    this.camera.lookAt(this.controls.target)
+  }
+
+  private groundPointFromPointer(): { x: number; y: number } | null {
+    if (!this.raycaster.ray.intersectPlane(this.groundPlane, this.groundHit)) return null
+    return { x: this.groundHit.x, y: this.groundHit.z }
+  }
+
+  private pickEnemyNear(x: number, y: number, maxDist = 1.15): string | null {
+    let best: string | null = null
+    let bestD = maxDist
+    for (const e of this.state.enemyUnits) {
+      if (e.hp <= 0) continue
+      const d = Math.hypot(e.x - x, e.y - y)
+      if (d < bestD) {
+        bestD = d
+        best = e.uid
+      }
+    }
+    return best
+  }
+
+  private tryHeroQ() {
+    if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
+    if (this.isCombatIntroHolding()) return
+    const hero = this.state.heroUnit
+    if (!hero) return
+    const gp = this.groundPointFromPointer()
+    let dx = 0
+    let dz = -1
+    if (gp) {
+      dx = gp.x - hero.x
+      dz = gp.y - hero.y
+    } else if (hero.faceDx != null && hero.faceDz != null) {
+      dx = hero.faceDx
+      dz = hero.faceDz
+    }
+    const events = this.state.castHeroQ(dx, dz)
+    if (events.length) {
+      this.handleCombatEvents(events)
+      sound.play('drop')
+      this.refreshHeroSkillBar()
+    }
+  }
+
+  private tryHeroW() {
+    if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
+    if (this.isCombatIntroHolding()) return
+    const events = this.state.castHeroW()
+    if (events.length) {
+      this.handleCombatEvents(events)
+      sound.play('drop')
+      this.refreshHeroSkillBar()
+    }
+  }
+
+  private tryHeroRKey() {
+    if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
+    if (this.isCombatIntroHolding()) return
+    if (this.state.heroAimingR) {
+      this.state.cancelHeroRAim()
+    } else {
+      this.state.beginHeroRAim()
+    }
+    this.syncHeroAimRing()
+    this.refreshHeroSkillBar()
+  }
+
+  private refreshHeroSkillBar() {
+    const show = this.state.playMode === 'hero' && this.state.phase === 'combat'
+    this.el.heroSkillBar.classList.toggle('hidden', !show)
+    this.el.heroSkillBar.setAttribute('aria-hidden', show ? 'false' : 'true')
+    if (!show) return
+
+    const setCd = (key: 'q' | 'w' | 'r', cd: number) => {
+      const el = this.el.heroSkillBar.querySelector<HTMLElement>(`[data-cd="${key}"]`)
+      const btn = this.el.heroSkillBar.querySelector<HTMLElement>(`.hero-skill[data-skill="${key}"]`)
+      if (!el || !btn) return
+      if (cd > 0.05) {
+        el.textContent = String(Math.ceil(cd))
+        btn.classList.remove('is-ready')
+      } else {
+        el.textContent = ''
+        btn.classList.add('is-ready')
+      }
+    }
+    setCd('q', this.state.heroCdQ)
+    setCd('w', this.state.heroCdW)
+    setCd('r', this.state.heroCdR)
+    const rBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="r"]')
+    rBtn?.classList.toggle('is-aiming', this.state.heroAimingR)
   }
 
   private createCrystalView() {
@@ -433,6 +798,7 @@ export class GameApp {
     root.add(label)
 
     this.scene.add(root)
+    root.visible = false
     this.crystalRoot = root
   }
 
@@ -440,7 +806,10 @@ export class GameApp {
     if (!this.crystalRoot || !this.crystalHpFill) return
     const c = this.state.crystal
     const defending = this.state.phase === 'baseDefense'
-    this.crystalRoot.visible = c.hp > 0
+    // 棋盘视角不显示水晶；仅进入水晶防守阶段时露出
+    const show = defending && c.hp > 0
+    this.crystalRoot.visible = show
+    if (this.crystalZoneGroup) this.crystalZoneGroup.visible = show
     const core = this.crystalRoot.children[0]
     if (core) core.rotation.y = time * (defending ? 1.2 : 0.35)
     const ratio = Math.max(0, c.hp / c.maxHp)
@@ -449,9 +818,9 @@ export class GameApp {
       ratio > 0.35 ? '#22d3ee' : ratio > 0.15 ? '#fbbf24' : '#ef4444'
   }
 
-  /** 军团模式禁用右键拖拽摄像机；枪手模式保留右键平移 */
+  /** 军团/英雄模式禁用右键拖拽摄像机；枪手模式保留右键平移 */
   private syncOrbitMouseButtons() {
-    if (this.state.playMode === 'legion') {
+    if (this.state.playMode === 'legion' || this.state.playMode === 'hero') {
       this.controls.mouseButtons.RIGHT = -1 as unknown as THREE.MOUSE
     } else {
       this.controls.mouseButtons.RIGHT = THREE.MOUSE.PAN
@@ -506,47 +875,58 @@ export class GameApp {
     this.scene.add(this.highlight)
   }
 
-  /** 恢复原始光照与柱子；返回柱子网格供回合结束流光叠加 */
+  /** 世界空间固定光照（不挂相机）；返回柱子网格供回合结束流光叠加 */
   private setupLights(): THREE.Mesh[] {
-    this.scene.fog = new THREE.Fog(0x152033, 26, 52)
-    this.scene.add(new THREE.AmbientLight(0xb8c9e8, 0.38))
-    this.scene.add(new THREE.HemisphereLight(0xd4e4ff, 0x2a3348, 1.05))
+    this.arenaDecor = buildTechArena(this.scene)
 
-    const key = new THREE.DirectionalLight(0xfff4e0, 1.65)
-    key.position.set(6, 14, 8)
+    // 灯光挂在场景根节点固定组，与镜头解耦
+    const lightRig = new THREE.Group()
+    lightRig.name = 'worldLightRig'
+    this.scene.add(lightRig)
+
+    lightRig.add(new THREE.AmbientLight(0xc5d4ec, 0.68))
+
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.88)
+    hemi.position.set(0, 1, 0)
+    lightRig.add(hemi)
+
+    // 主光偏顶，世界坐标固定；阴影只服务单位落影
+    const key = new THREE.DirectionalLight(0xfff6e8, 1.1)
+    key.position.set(2.5, 20, 6)
+    key.target.position.set(0, 0, 0)
     key.castShadow = true
     key.shadow.mapSize.set(2048, 2048)
-    key.shadow.camera.near = 1
-    key.shadow.camera.far = 40
-    key.shadow.camera.left = -12
-    key.shadow.camera.right = 12
-    key.shadow.camera.top = 12
+    key.shadow.camera.near = 2
+    key.shadow.camera.far = 70
+    key.shadow.camera.left = -14
+    key.shadow.camera.right = 14
+    key.shadow.camera.top = 42
     key.shadow.camera.bottom = -12
-    key.shadow.bias = -0.0002
-    this.scene.add(key)
+    key.shadow.bias = -0.00015
+    key.shadow.normalBias = 0.03
+    key.shadow.radius = 3
+    lightRig.add(key)
+    lightRig.add(key.target)
 
-    const fill = new THREE.DirectionalLight(0x9ec5ff, 0.62)
-    fill.position.set(-8, 6, -4)
-    this.scene.add(fill)
+    const fill = new THREE.DirectionalLight(0xb4d0ff, 0.9)
+    fill.position.set(-6, 12, -5)
+    fill.target.position.set(0, 0, 0)
+    lightRig.add(fill)
+    lightRig.add(fill.target)
+
+    const boardFill = new THREE.DirectionalLight(0xffffff, 0.42)
+    boardFill.position.set(0, 22, 0)
+    boardFill.target.position.set(0, 0, 0)
+    lightRig.add(boardFill)
+    lightRig.add(boardFill.target)
 
     const rim = new THREE.DirectionalLight(0xa5f3fc, 0.28)
-    rim.position.set(0, 4, -10)
-    this.scene.add(rim)
+    rim.position.set(0, 5, -12)
+    rim.target.position.set(0, 0, 0)
+    lightRig.add(rim)
+    lightRig.add(rim.target)
 
-    const pillars: THREE.Mesh[] = []
-    for (let i = 0; i < 8; i++) {
-      const h = 2 + Math.random() * 4
-      const mat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.1 })
-      mat.roughness = 0.85
-      const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.4, h, 0.4), mat)
-      const side = i < 4 ? -1 : 1
-      pillar.position.set(side * (7 + (i % 4) * 0.8), h / 2, -6 + (i % 4) * 3.5)
-      pillar.castShadow = true
-      pillar.userData.flowSize = { x: 0.4, y: h, z: 0.4 }
-      this.scene.add(pillar)
-      pillars.push(pillar)
-    }
-    return pillars
+    return this.arenaDecor.flowPillars
   }
 
   /** 在格子/柱子上挂隐藏流光描边，仅回合结束时点亮 */
@@ -573,9 +953,9 @@ export class GameApp {
       band: 0.1,
     })
     const pillarMat = createEdgeFlowMaterial({
-      baseColor: 0x64748b,
+      baseColor: 0x0ea5e9,
       flowColor: 0xa5f3fc,
-      baseAlpha: 0.2,
+      baseAlpha: 0.22,
       speed: 0.4,
       band: 0.09,
     })
@@ -595,9 +975,9 @@ export class GameApp {
     for (const pillar of pillars) {
       const size = pillar.userData.flowSize as { x: number; y: number; z: number }
       const edges = createFlowEdges(size, pillarMat)
-      edges.position.copy(pillar.position)
       edges.scale.setScalar(1.04)
-      this.scene.add(edges)
+      // 挂在柱体本地，适配科技能量柱的嵌套结构
+      pillar.add(edges)
       this.edgeFlowOverlays.push(edges)
     }
   }
@@ -693,6 +1073,7 @@ export class GameApp {
     })
     this.el.btnBackpackClose.addEventListener('click', () => this.closeBackpack())
     this.el.backpackBackdrop.addEventListener('click', () => this.closeBackpack())
+    this.el.btnQuickFuse.addEventListener('click', () => void this.runQuickFuse())
     this.el.btnRestart.addEventListener('click', () => {
       this.openHomeConfirm()
     })
@@ -724,34 +1105,20 @@ export class GameApp {
 
     this.el.ctxMenu.querySelector('[data-action="fuse"]')!.addEventListener('click', () => {
       const cardId = this.ctxTargetCardId
+      const uid = this.ctxTargetUid
+      const mode = this.ctxMode
       this.hideCtxMenu()
-      if (cardId) void this.runFuse(cardId)
+      if (mode === 'board' && uid) void this.runFuseUnit(uid)
+      else if (cardId) void this.runFuse(cardId)
     })
 
-    this.el.ctxMenu.querySelector('[data-action="to-loadout"]')!.addEventListener('click', () => {
+    this.el.ctxMenu.querySelector('[data-action="recycle"]')!.addEventListener('click', () => {
       const cardId = this.ctxTargetCardId
+      const uid = this.ctxTargetUid
+      const mode = this.ctxMode
       this.hideCtxMenu()
-      if (cardId && this.state.addToLoadout(cardId)) {
-        sound.play('drop')
-        this.refreshUi()
-      } else {
-        this.refreshHudOnly()
-      }
-    })
-
-    this.el.ctxMenu.querySelector('[data-action="to-stash"]')!.addEventListener('click', () => {
-      const cardId = this.ctxTargetCardId
-      this.hideCtxMenu()
-      if (cardId && this.state.removeFromLoadout(cardId)) {
-        if (this.selectedLoadoutId === cardId) {
-          this.selectedLoadoutId = null
-          this.setDeployCamera(false)
-        }
-        sound.play('sell')
-        this.refreshUi()
-      } else {
-        this.refreshHudOnly()
-      }
+      if (mode === 'board' && uid) this.runRecycleUnit(uid)
+      else if (cardId) this.runRecycle(cardId)
     })
   }
 
@@ -759,11 +1126,12 @@ export class GameApp {
     if (this.state.phase !== 'shop') return
     this.fps.uiBlocking = true
     if (this.fpsMode && this.state.fpsBuilding) this.fps.unlockPointer()
-    this.el.shopHint.textContent = '购入进仓库 · 防御塔每波仅可上场 1 座'
+    this.el.shopHint.textContent = '购入进编队 · 防御塔每波仅可上场 1 座'
     this.state.refreshShopCatalog()
     this.ensureShopSelection()
     this.setShopQty(1)
     this.renderShopList()
+    prefetchModelThumbs(this.state.shop.map((o) => o.defId))
     this.el.shopModal.classList.remove('hidden')
     this.el.shopModal.setAttribute('aria-hidden', 'false')
   }
@@ -836,9 +1204,17 @@ export class GameApp {
       btn.textContent = '购买'
       return
     }
+    const slots = this.state.armySlotsLeft
     const cost = getUnitDef(defId).cost
-    const total = cost * this.shopQty
-    btn.textContent = `购买 · ${total} 金`
+    if (slots <= 0) {
+      btn.textContent = '编队已满'
+      btn.disabled = true
+      return
+    }
+    const qty = Math.min(this.shopQty, slots)
+    const total = cost * qty
+    btn.textContent =
+      qty < this.shopQty ? `购买 ${qty} · ${total} 金` : `购买 · ${total} 金`
     btn.disabled = this.state.gold < total || this.state.phase !== 'shop'
   }
 
@@ -881,12 +1257,19 @@ export class GameApp {
     this.renderShopList()
   }
 
+  private hasBackpackContent() {
+    return (
+      this.state.loadout.length > 0 ||
+      this.state.playerUnits.some((u) => !u.isFpsAvatar)
+    )
+  }
+
   private toggleBackpack() {
     if (!this.el.backpackModal.classList.contains('hidden')) {
       this.closeBackpack()
       return
     }
-    if (this.state.stash.length === 0 && this.state.loadout.length === 0) {
+    if (!this.hasBackpackContent()) {
       this.showBackpackEmptyTip()
       return
     }
@@ -912,7 +1295,7 @@ export class GameApp {
 
   private openBackpack() {
     if (this.state.phase !== 'shop') return
-    if (this.state.stash.length === 0 && this.state.loadout.length === 0) {
+    if (!this.hasBackpackContent()) {
       this.showBackpackEmptyTip()
       return
     }
@@ -1007,6 +1390,11 @@ export class GameApp {
   }
 
   private onKey(e: KeyboardEvent) {
+    if (e.code === 'Escape' && !this.el.howtoModal.classList.contains('hidden')) {
+      e.preventDefault()
+      this.closeHowToPlay()
+      return
+    }
     if (this.state.phase === 'menu') return
     if (e.code === 'Escape' && !this.el.homeConfirm.classList.contains('hidden')) {
       e.preventDefault()
@@ -1044,6 +1432,12 @@ export class GameApp {
       return
     }
     if (e.code === 'Escape') {
+      if (this.state.playMode === 'hero' && this.state.heroAimingR) {
+        this.state.cancelHeroRAim()
+        this.syncHeroAimRing()
+        this.refreshHeroSkillBar()
+        return
+      }
       this.closeShop()
       this.closeBackpack()
       this.hideCtxMenu()
@@ -1058,6 +1452,30 @@ export class GameApp {
       }
       this.updateBackpackBadge()
       return
+    }
+    if (this.state.playMode === 'hero' && this.state.phase === 'combat') {
+      if (e.code === 'KeyS') {
+        e.preventDefault()
+        this.state.heroCancelAll()
+        this.syncHeroAimRing()
+        this.refreshHeroSkillBar()
+        return
+      }
+      if (e.code === 'KeyQ') {
+        e.preventDefault()
+        this.tryHeroQ()
+        return
+      }
+      if (e.code === 'KeyW') {
+        e.preventDefault()
+        this.tryHeroW()
+        return
+      }
+      if (e.code === 'KeyR') {
+        e.preventDefault()
+        this.tryHeroRKey()
+        return
+      }
     }
     if (e.code === 'Space' || e.code === 'Enter') {
       e.preventDefault()
@@ -1436,6 +1854,167 @@ export class GameApp {
     return hits[0].object.userData as { col: number; row: number }
   }
 
+  /** 根据当前 raycaster 更新部署高亮格 */
+  private updateDeployHighlight() {
+    if (!this.highlight) return
+    const cell = this.pickCell()
+    if (!cell) {
+      this.highlight.visible = false
+      return
+    }
+    const target = this.playerCells.find(
+      (c) => c.userData.col === cell.col && c.userData.row === cell.row,
+    )
+    if (!target) {
+      this.highlight.visible = false
+      return
+    }
+    this.highlight.position.x = target.position.x
+    this.highlight.position.z = target.position.z
+    this.highlight.visible = true
+    const mat = this.highlight.material as THREE.MeshBasicMaterial
+    const occupied = this.state.occupied.has(`${cell.col},${cell.row}`)
+    mat.color.setHex(occupied ? 0xef4444 : 0x4ade80)
+    mat.opacity = occupied ? 0.4 : 0.5
+  }
+
+  private beginCardDrag(cardId: string, e: PointerEvent) {
+    this.cancelCardDrag()
+    this.hideCtxMenu()
+    this.cardDragId = cardId
+    this.cardDragMoved = false
+    this.cardDragStartX = e.clientX
+    this.cardDragStartY = e.clientY
+    this.cardDragPointerId = e.pointerId
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== this.cardDragPointerId) return
+      this.onCardDragMove(ev)
+    }
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== this.cardDragPointerId) return
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      this.onCardDragUp(ev)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
+
+  private onCardDragMove(ev: PointerEvent) {
+    if (!this.cardDragId) return
+    const dx = ev.clientX - this.cardDragStartX
+    const dy = ev.clientY - this.cardDragStartY
+    if (!this.cardDragMoved && Math.hypot(dx, dy) < GameApp.CARD_DRAG_THRESH) return
+
+    if (!this.cardDragMoved) {
+      this.cardDragMoved = true
+      this.ensureCardDragGhost(this.cardDragId)
+      document.body.classList.add('card-dragging')
+      this.controls.enabled = false
+      this.selectedLoadoutId = this.cardDragId
+      this.setDeployCamera(true)
+      this.applyLoadoutLayout(false)
+      const src = this.el.loadoutList.querySelector<HTMLElement>(
+        `.poker-card[data-card-id="${this.cardDragId}"]`,
+      )
+      src?.classList.add('card-drag-source')
+    }
+
+    if (this.cardDragGhost) {
+      this.cardDragGhost.style.left = `${ev.clientX}px`
+      this.cardDragGhost.style.top = `${ev.clientY}px`
+    }
+
+    this.setPointerFromEvent(ev)
+    this.updateDeployHighlight()
+  }
+
+  private onCardDragUp(ev: PointerEvent) {
+    const cardId = this.cardDragId
+    const moved = this.cardDragMoved
+    this.cancelCardDrag()
+
+    if (!cardId || this.fusing || this.state.phase !== 'shop') return
+
+    if (moved) {
+      this.setPointerFromEvent(ev)
+      const cell = this.pickCell()
+      if (cell && this.state.deploy(cardId, cell.col, cell.row)) {
+        sound.play('drop')
+        this.afterDeploySuccess()
+      } else {
+        this.selectedLoadoutId = null
+        this.setDeployCamera(false)
+        this.refreshUi()
+        if (cell) this.showToast(this.state.message || '无法放置')
+      }
+      return
+    }
+
+    this.handleLoadoutCardClick(cardId)
+  }
+
+  private ensureCardDragGhost(cardId: string) {
+    this.removeCardDragGhost()
+    const src = this.el.loadoutList.querySelector<HTMLElement>(
+      `.poker-card[data-card-id="${cardId}"]`,
+    )
+    if (!src) return
+    const ghost = src.cloneNode(true) as HTMLElement
+    const accent = src.style.getPropertyValue('--accent')
+    ghost.removeAttribute('style')
+    ghost.className = 'poker-card card-drag-ghost'
+    if (accent) ghost.style.setProperty('--accent', accent)
+    ghost.style.left = `${this.cardDragStartX}px`
+    ghost.style.top = `${this.cardDragStartY}px`
+    document.body.appendChild(ghost)
+    this.cardDragGhost = ghost
+  }
+
+  private removeCardDragGhost() {
+    this.cardDragGhost?.remove()
+    this.cardDragGhost = null
+  }
+
+  private cancelCardDrag() {
+    this.removeCardDragGhost()
+    document.body.classList.remove('card-dragging')
+    this.el.loadoutList
+      .querySelectorAll('.card-drag-source')
+      .forEach((el) => el.classList.remove('card-drag-source'))
+    if (this.highlight) this.highlight.visible = false
+    if (!this.dragUid) this.controls.enabled = true
+    this.cardDragId = null
+    this.cardDragMoved = false
+    this.cardDragPointerId = null
+  }
+
+  private handleLoadoutCardClick(cardId: string) {
+    if (this.fusing || this.state.phase !== 'shop') return
+    const card = this.state.loadout.find((c) => c.id === cardId)
+    if (!card) return
+    const def = getUnitDef(card.defId)
+
+    if (this.selectedLoadoutId === card.id) {
+      if (this.state.deploy(card.id)) {
+        sound.play('drop')
+        this.afterDeploySuccess()
+      } else {
+        this.refreshHudOnly()
+      }
+      return
+    }
+    this.selectedLoadoutId = card.id
+    const starTxt = card.star > 0 ? ` ${card.star}★` : ''
+    this.state.message = `已选中 ${def.name}${starTxt}，拖到棋盘或点击格子部署`
+    this.refreshHudOnly()
+    this.setDeployCamera(true)
+    this.applyLoadoutLayout(false)
+  }
+
   private pickUnitUid(): string | null {
     const roots = [...this.unitViews.values()]
       .filter((v) => this.state.playerUnits.some((u) => u.uid === v.uid))
@@ -1452,6 +2031,24 @@ export class GameApp {
 
   private onContextMenu(e: MouseEvent) {
     e.preventDefault()
+    if (this.state.playMode === 'hero' && this.state.phase === 'combat' && !this.isCombatIntroHolding()) {
+      this.setPointerFromEvent(e as PointerEvent)
+      const gp = this.groundPointFromPointer()
+      if (!gp) return
+      const enemyUid = this.pickEnemyNear(gp.x, gp.y)
+      if (enemyUid) {
+        this.state.heroCommandAttack(enemyUid)
+        const foe = this.state.enemyUnits.find((e) => e.uid === enemyUid)
+        if (foe) this.fx.spawnLockOnPulse(foe.x, foe.y, HERO_SKILLS.color)
+        sound.play('drop')
+      } else {
+        this.state.heroCommandMove(gp.x, gp.y)
+        this.fx.spawnMoveMarker(gp.x, gp.y, 0x22d3ee)
+        this.hideHeroLockOn()
+        sound.play('drop')
+      }
+      return
+    }
     if (this.state.phase !== 'shop' || this.fusing) return
     this.setPointerFromEvent(e as PointerEvent)
     const uid = this.pickUnitUid()
@@ -1466,27 +2063,22 @@ export class GameApp {
     this.ctxMode = 'board'
     this.ctxTargetUid = uid
     this.ctxTargetCardId = null
-    this.setCtxActions({ fuse: false, del: true })
+    const canFuse = this.state.canFuseUnit(uid)
+    this.setCtxActions({
+      fuse: canFuse,
+      recycle: true,
+      del: true,
+    })
     this.placeCtxMenu(clientX, clientY)
   }
 
-  private showConfigCtxMenu(cardId: string, clientX: number, clientY: number) {
+  private showLoadoutCardCtxMenu(cardId: string, clientX: number, clientY: number) {
     this.ctxMode = 'config'
-    this.ctxTargetCardId = cardId
     this.ctxTargetUid = null
-    const inStash = this.state.stash.some((c) => c.id === cardId)
-    const inLoadout = this.state.loadout.some((c) => c.id === cardId)
-    const canFuse = this.state.canFuse(cardId)
-    if (!canFuse && !inStash && !inLoadout) {
-      this.hideCtxMenu()
-      this.state.message = '暂无可执行操作（合成需 3 张同星）'
-      this.refreshHudOnly()
-      return
-    }
+    this.ctxTargetCardId = cardId
     this.setCtxActions({
-      fuse: canFuse,
-      toLoadout: inStash && this.state.armySlotsLeft > 0,
-      toStash: inLoadout,
+      fuse: this.state.canFuse(cardId),
+      recycle: true,
       del: false,
     })
     this.placeCtxMenu(clientX, clientY)
@@ -1494,14 +2086,12 @@ export class GameApp {
 
   private setCtxActions(flags: {
     fuse: boolean
-    toLoadout?: boolean
-    toStash?: boolean
+    recycle?: boolean
     del: boolean
   }) {
     const q = (a: string) => this.el.ctxMenu.querySelector<HTMLElement>(`[data-action="${a}"]`)!
     q('fuse').classList.toggle('hidden', !flags.fuse)
-    q('to-loadout').classList.toggle('hidden', !flags.toLoadout)
-    q('to-stash').classList.toggle('hidden', !flags.toStash)
+    q('recycle').classList.toggle('hidden', !flags.recycle)
     q('delete').classList.toggle('hidden', !flags.del)
   }
 
@@ -1531,12 +2121,8 @@ export class GameApp {
     const card = this.state.findCard(cardId)
     if (!card) return
 
-    const group = this.state.allOwnedCards().filter(
-      (c) => c.defId === card.defId && c.star === card.star,
-    )
-
     this.fusing = true
-    if (group.some((c) => c.id === this.selectedLoadoutId)) {
+    if (this.state.loadout.some((c) => c.id === this.selectedLoadoutId && c.defId === card.defId && c.star === card.star)) {
       this.selectedLoadoutId = null
       this.setDeployCamera(false)
     }
@@ -1552,6 +2138,84 @@ export class GameApp {
     } finally {
       this.fusing = false
       this.refreshUi()
+      this.syncUnits(this.clock.elapsedTime)
+    }
+  }
+
+  private async runFuseUnit(uid: string) {
+    if (this.fusing || !this.state.canFuseUnit(uid)) return
+    this.fusing = true
+    this.selectedLoadoutId = null
+    this.setDeployCamera(false)
+    const result = this.state.fuseUnit(uid)
+    if (!result) {
+      this.fusing = false
+      return
+    }
+    try {
+      await playFuseAnimation({ result: result.result })
+      sound.play('buy')
+    } finally {
+      this.fusing = false
+      this.refreshUi()
+      this.syncUnits(this.clock.elapsedTime)
+    }
+  }
+
+  private async runQuickFuse() {
+    if (this.fusing || this.state.phase !== 'shop') return
+    if (!this.state.hasFuseReady()) {
+      this.state.message = '没有可合成的卡牌（需 3 张同兵种同星，含场上）'
+      this.refreshHudOnly()
+      this.showToast(this.state.message)
+      return
+    }
+
+    this.fusing = true
+    this.selectedLoadoutId = null
+    this.setDeployCamera(false)
+    try {
+      const results = this.state.quickFuseAll()
+      if (results.length === 1) {
+        await playFuseAnimation({ result: results[0].result })
+        sound.play('buy')
+      } else if (results.length > 1) {
+        sound.play('buy')
+        this.showToast(`快速合成 ${results.length} 次`)
+      }
+    } finally {
+      this.fusing = false
+      this.refreshUi()
+      this.syncUnits(this.clock.elapsedTime)
+    }
+  }
+
+  private runRecycle(cardId: string) {
+    if (this.fusing || this.state.phase !== 'shop') return
+    if (this.selectedLoadoutId === cardId) {
+      this.selectedLoadoutId = null
+      this.setDeployCamera(false)
+    }
+    const result = this.state.recycle(cardId)
+    if (result) {
+      sound.play('sell')
+      this.showToast(`回收 +${result.gold} 金`)
+      this.refreshUi()
+    } else {
+      this.refreshHudOnly()
+    }
+  }
+
+  private runRecycleUnit(uid: string) {
+    if (this.fusing || this.state.phase !== 'shop') return
+    const result = this.state.recycleUnit(uid)
+    if (result) {
+      sound.play('sell')
+      this.showToast(`回收 +${result.gold} 金`)
+      this.refreshUi()
+      this.syncUnits(this.clock.elapsedTime)
+    } else {
+      this.refreshHudOnly()
     }
   }
 
@@ -1567,6 +2231,28 @@ export class GameApp {
     if (e.button !== 0) return
     this.hideCtxMenu()
     this.setPointerFromEvent(e)
+
+    if (
+      this.state.playMode === 'hero' &&
+      this.state.phase === 'combat' &&
+      this.state.heroAimingR &&
+      !this.isCombatIntroHolding()
+    ) {
+      const gp = this.groundPointFromPointer()
+      if (gp) {
+        const events = this.state.confirmHeroR(gp.x, gp.y)
+        if (events.length) {
+          this.handleCombatEvents(events)
+          this.syncHeroCageVisual()
+          this.syncHeroAimRing()
+          sound.play('drop')
+          this.refreshHeroSkillBar()
+        } else {
+          this.syncHeroAimRing()
+        }
+      }
+      return
+    }
 
     if (this.state.phase !== 'shop') return
 
@@ -1593,8 +2279,11 @@ export class GameApp {
   }
 
   private onPointerMove(e: PointerEvent) {
-    if (!this.dragUid || this.state.phase !== 'shop') return
     this.setPointerFromEvent(e)
+    if (this.state.playMode === 'hero' && this.state.heroAimingR) {
+      this.syncHeroAimRing()
+    }
+    if (!this.dragUid || this.state.phase !== 'shop') return
     this.dragMoved = true
 
     const hit = new THREE.Vector3()
@@ -1602,21 +2291,7 @@ export class GameApp {
     const view = this.unitViews.get(this.dragUid)
     if (view && hit) view.root.position.set(hit.x, 0.2, hit.z)
 
-    const cell = this.pickCell()
-    if (this.highlight) {
-      if (cell) {
-        const target = this.playerCells.find(
-          (c) => c.userData.col === cell.col && c.userData.row === cell.row,
-        )
-        if (target) {
-          this.highlight.position.x = target.position.x
-          this.highlight.position.z = target.position.z
-          this.highlight.visible = true
-        }
-      } else {
-        this.highlight.visible = false
-      }
-    }
+    this.updateDeployHighlight()
   }
 
   private onPointerUp(e: PointerEvent) {
@@ -1668,12 +2343,24 @@ export class GameApp {
           : '枪兵'
         : this.state.playMode === 'legion'
           ? '军团'
-          : '—'
+          : this.state.playMode === 'hero'
+            ? '英雄'
+            : '—'
     this.el.mode.textContent = modeLabel
-    this.el.phase.textContent = phaseMap[this.state.phase] ?? this.state.phase
+    if (this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null) {
+      this.el.phase.textContent = '下一波'
+    } else {
+      this.el.phase.textContent = phaseMap[this.state.phase] ?? this.state.phase
+    }
 
-    const cd = this.state.prepCountdownDisplay
-    if (this.state.phase === 'shop' && cd != null) {
+    const cd =
+      this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null
+        ? Math.max(1, Math.ceil(this.state.heroIntermissionLeft))
+        : this.state.prepCountdownDisplay
+    if (
+      (this.state.phase === 'shop' && cd != null) ||
+      (this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null)
+    ) {
       this.el.countdown.textContent = `${cd}s`
       this.el.countdown.classList.remove('hidden')
     } else {
@@ -1736,12 +2423,26 @@ export class GameApp {
     this.el.endScreen.setAttribute('aria-hidden', 'false')
   }
 
-  /** 开战成功：倒计时 + 放置格淡出，结束后再进入战斗 tick */
-  private onCombatStarted() {
+  /** 开战成功：倒计时 + 放置格淡出；holdGameplay=false 时不暂停操作（英雄后续波） */
+  private onCombatStarted(opts?: { holdGameplay?: boolean }) {
+    const hold = opts?.holdGameplay !== false
+    this.syncPlacementGridVisibility()
+
+    if (!hold) {
+      this.combatIntroHold = false
+      this.combatIntroLeft = 0
+      this.hideCombatIntro()
+      if (this.placementLayer) {
+        this.placementFade = 0
+        this.placementFadeTarget = 0
+        applyPlacementLayerFade(this.placementLayer, 0)
+      }
+      return
+    }
+
     this.combatIntroHold = true
     this.combatIntroLeft = GameApp.COMBAT_INTRO_COUNT_SEC + GameApp.COMBAT_INTRO_GO_SEC
     this.combatIntroShownKey = ''
-    this.syncPlacementGridVisibility()
     this.showCombatIntro()
     this.syncCombatIntroDisplay(true)
   }
@@ -1809,6 +2510,13 @@ export class GameApp {
   /** 战斗中隐藏放置方格，仅保留地面；准备/结算时恢复（带动画目标） */
   private syncPlacementGridVisibility() {
     if (!this.placementLayer) return
+    if (this.state.playMode === 'hero') {
+      // 英雄波间/战斗：放置格始终收起
+      this.placementFadeTarget =
+        this.state.phase === 'combat' || this.state.heroUid != null ? 0 : 1
+      if (this.state.phase === 'combat' && this.highlight) this.highlight.visible = false
+      return
+    }
     const fighting =
       this.state.phase === 'combat' || this.state.phase === 'baseDefense'
     this.placementFadeTarget = fighting ? 0 : 1
@@ -1843,21 +2551,31 @@ export class GameApp {
     const end = this.state.phase === 'victory' || this.state.phase === 'defeat'
     const legionPrep = prep && this.state.playMode === 'legion'
     const gunnerPrep = prep && this.state.playMode === 'gunner'
+    const heroPick =
+      prep && this.state.playMode === 'hero' && this.state.heroUid == null
     const gunnerBuilding = gunnerPrep && this.state.fpsBuilding && this.fpsMode
     const showPrepChrome = legionPrep || gunnerPrep
 
     this.syncPlacementGridVisibility()
     this.syncOrbitMouseButtons()
+    this.refreshHeroSkillBar()
 
-    this.el.homeScreen.classList.toggle('hidden', !atMenu)
-    this.el.homeScreen.setAttribute('aria-hidden', atMenu ? 'false' : 'true')
+    this.el.homeScreen.classList.toggle('hidden', !atMenu || !this.homeUnlocked)
+    this.el.homeScreen.setAttribute(
+      'aria-hidden',
+      atMenu && this.homeUnlocked ? 'false' : 'true',
+    )
     if (atMenu) {
+      this.closeHeroPick()
       this.ensureCursorVisible()
       // 再补一帧，防止上一局 FPS 的异步锁晚到
       requestAnimationFrame(() => {
         if (this.state.phase === 'menu') this.ensureCursorVisible()
       })
     }
+
+    if (heroPick) this.openHeroPick()
+    else if (!prep || this.state.playMode !== 'hero') this.closeHeroPick()
 
     if (end) this.showEndScreen()
     else this.hideEndScreen()
@@ -1870,18 +2588,23 @@ export class GameApp {
     this.el.btnBackpack.classList.toggle('hidden', !showPrepChrome)
     this.el.btnRestart.style.display = 'none'
 
-    const showHome = !atMenu && !end
+    const showHome = !atMenu && !end && !heroPick
     this.el.btnHome.classList.toggle('hidden', !showHome)
     this.el.btnHome.style.display = showHome ? 'inline-flex' : 'none'
     if (!showHome) this.closeHomeConfirm()
 
     // 顶栏 / 底栏：首页、结算或 FPS 战斗中隐藏；枪兵建造时保留底栏
-    document.getElementById('hud-top')!.style.display = atMenu || end ? 'none' : ''
+    document.getElementById('hud-top')!.style.display =
+      atMenu || end || heroPick ? 'none' : ''
     const showActionBar =
-      !atMenu && !end && !(this.fpsMode && !this.state.fpsBuilding)
+      !atMenu &&
+      !end &&
+      !heroPick &&
+      this.state.playMode !== 'hero' &&
+      !(this.fpsMode && !this.state.fpsBuilding)
     document.getElementById('action-bar')!.style.display = showActionBar ? '' : 'none'
 
-    if (!prep) {
+    if (!prep || this.state.playMode === 'hero') {
       this.closeShop()
       this.closeBackpack()
       this.selectedLoadoutId = null
@@ -1891,7 +2614,7 @@ export class GameApp {
     }
     this.updateBackpackBadge()
     this.renderLoadoutBar()
-    if (gunnerPrep) {
+    if (gunnerPrep || this.state.playMode === 'hero') {
       this.el.loadoutBar.classList.add('hidden')
     }
     this.syncGunnerPrepChrome()
@@ -1975,15 +2698,15 @@ export class GameApp {
           return `${TURRET_SKILL_LABEL[skill]}：${TURRET_SKILL_DESC[skill]} · 每波最多 1 座`
         })()
       : def.healAmount != null
-        ? '治疗友军 · 购入后进入仓库，三张相同可升星'
-        : '购入后进入仓库，三张相同可合成更高星'
+        ? '治疗友军 · 购入后进入编队，三张相同可升星'
+        : '购入后进入编队，三张相同可合成更高星'
     this.shopPreview.bind(this.el.shopDetailCanvas)
     this.shopPreview.showUnit(def)
     this.updateShopBuyButton()
   }
 
   private updateBackpackBadge() {
-    const n = this.state.stash.length + this.state.loadout.length
+    const n = this.state.loadout.length
     this.el.backpackCount.textContent = String(n)
   }
 
@@ -1994,20 +2717,26 @@ export class GameApp {
       card.star > 0
         ? `<span class="star-badge">${starLabel(card.star)}</span>`
         : `<span class="star-badge dim">基础</span>`
+    const accent = `#${def.color.toString(16).padStart(6, '0')}`
     return `
       <div class="poker-inner">
         <div class="poker-face poker-front">
-          <div class="poker-top">
-            <span class="poker-role">${unitKindLabel(def)}</span>
-            ${badge}
+          <div class="poker-art" aria-hidden="true">
+            <img class="poker-model" data-def-id="${card.defId}" alt="" draggable="false" />
+            <span class="poker-model-fallback" style="--accent:${accent}"></span>
           </div>
-          <div class="poker-hero">
-            <span class="shape-dot" style="background:var(--accent)"></span>
-          </div>
-          <strong class="poker-name">${def.name}</strong>
-          <div class="poker-stats">
-            <span><i>HP</i>${stats.maxHp}</span>
-            <span><i>ATK</i>${stats.atk}</span>
+          <div class="poker-chrome">
+            <div class="poker-top">
+              <span class="poker-role">${unitKindLabel(def)}</span>
+              ${badge}
+            </div>
+            <div class="poker-footer">
+              <strong class="poker-name">${def.name}</strong>
+              <div class="poker-stats">
+                <span><i>HP</i>${stats.maxHp}</span>
+                <span><i>ATK</i>${stats.atk}</span>
+              </div>
+            </div>
           </div>
         </div>
         <div class="poker-face poker-back">
@@ -2017,83 +2746,72 @@ export class GameApp {
     `
   }
 
-  private applyLoadoutLayout(animateFromCenter = false) {
+  private pokerDeployedHtml(uid: string) {
+    const unit = this.state.playerUnits.find((u) => u.uid === uid)
+    if (!unit) return ''
+    const def = getUnitDef(unit.defId)
+    const star = (unit.star ?? 0) as StarLevel
+    const stats = statsAtStar(unit.defId, star)
+    const badge =
+      star > 0
+        ? `<span class="star-badge">${starLabel(star)}</span>`
+        : `<span class="star-badge dim">基础</span>`
+    const hpTxt =
+      unit.hp < unit.maxHp ? `${Math.ceil(unit.hp)}/${unit.maxHp}` : String(unit.maxHp)
+    const accent = `#${def.color.toString(16).padStart(6, '0')}`
+    return `
+      <div class="poker-inner">
+        <div class="poker-face poker-front">
+          <div class="poker-status-bar">上场</div>
+          <div class="poker-art" aria-hidden="true">
+            <img class="poker-model" data-def-id="${unit.defId}" alt="" draggable="false" />
+            <span class="poker-model-fallback" style="--accent:${accent}"></span>
+          </div>
+          <div class="poker-chrome">
+            <div class="poker-top">
+              <span class="poker-role">${unitKindLabel(def)}</span>
+              ${badge}
+            </div>
+            <div class="poker-footer">
+              <strong class="poker-name">${def.name}</strong>
+              <div class="poker-stats">
+                <span><i>HP</i>${hpTxt}</span>
+                <span><i>ATK</i>${stats.atk}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="poker-face poker-back">
+          <div class="back-mark"></div>
+        </div>
+      </div>
+    `
+  }
+
+  private bindPokerModel(el: HTMLElement, defId: string) {
+    applyModelThumb(el.querySelector<HTMLImageElement>('img.poker-model'), defId)
+  }
+
+  private applyLoadoutLayout(_animateFromCenter = false) {
     if (this.state.phase !== 'shop') return
 
     const cards = [...this.el.loadoutList.querySelectorAll<HTMLElement>('.poker-card')]
-    const n = cards.length
-    if (n === 0) return
+    if (cards.length === 0) return
 
-    if (this.selectedLoadoutId) {
-      this.applyDeployLayout(cards)
-      return
-    }
-
-    this.el.loadoutList.classList.remove('deploy-mode', 'combat-preview')
+    this.el.loadoutList.classList.toggle('deploy-mode', !!this.selectedLoadoutId)
+    this.el.loadoutList.classList.remove('combat-preview')
     this.el.loadoutBar.classList.remove('combat-stack')
 
-    const maxSpread = Math.min(34, 5 + n * 4)
-    const spacing = Math.min(82, 560 / Math.max(n, 1))
-
-    cards.forEach((el, i) => {
-      el.classList.remove('flipped', 'deploy-pick', 'deploy-stack')
-      const t = n === 1 ? 0 : i / (n - 1) - 0.5
-      const rot = t * maxSpread
-      const x = t * spacing * (n - 1)
-      const base = `translate(calc(-50% + ${x}px), 0px) rotate(${rot}deg)`
-      el.style.zIndex = String(10 + i)
-
-      if (animateFromCenter) {
-        el.style.transform = 'translate(-50%, 28px) rotate(0deg) scale(0.88)'
-        requestAnimationFrame(() => {
-          el.style.transform = base
-        })
-      } else {
-        el.style.transform = base
-      }
-
-      el.onmouseenter = () => {
-        if (this.selectedLoadoutId) return
-        el.style.transform = `translate(calc(-50% + ${x}px), -26px) rotate(${rot * 0.55}deg) scale(1.1)`
-        el.style.zIndex = '40'
-      }
-      el.onmouseleave = () => {
-        if (this.selectedLoadoutId) return
-        el.style.transform = `translate(calc(-50% + ${x}px), 0px) rotate(${rot}deg)`
-        el.style.zIndex = String(10 + i)
-      }
-    })
-  }
-
-  /** 选中牌突出，其余翻面堆叠 */
-  private applyDeployLayout(cards: HTMLElement[]) {
-    this.el.loadoutList.classList.add('deploy-mode')
-    this.el.loadoutList.classList.remove('combat-preview')
-    const fan = this.el.loadoutList
-    const fanW = fan.clientWidth || window.innerWidth * 0.5
-    const dockX = Math.min(fanW * 0.32, 140)
-    const dockY = 2
-
-    let stack = 0
     cards.forEach((el) => {
       el.onmouseenter = null
       el.onmouseleave = null
-      const isPick = el.dataset.cardId === this.selectedLoadoutId
-      if (isPick) {
-        el.classList.add('selected', 'deploy-pick')
-        el.classList.remove('flipped', 'deploy-stack')
-        el.style.zIndex = '40'
-        el.style.transform = `translate(calc(-50% + ${dockX}px), ${dockY}px) rotate(-5deg) scale(1.12)`
-      } else {
-        el.classList.remove('selected', 'deploy-pick')
-        el.classList.add('flipped', 'deploy-stack')
-        const ox = -14 - stack * 10
-        const oy = 8 + stack * 4
-        const rot = -10 - stack * 2
-        el.style.zIndex = String(20 - stack)
-        el.style.transform = `translate(calc(-50% + ${dockX + ox}px), ${dockY + oy}px) rotate(${rot}deg) scale(0.9)`
-        stack += 1
-      }
+      el.style.transform = ''
+      el.style.zIndex = ''
+      const isPick = !!this.selectedLoadoutId && el.dataset.cardId === this.selectedLoadoutId
+      el.classList.toggle('selected', isPick)
+      el.classList.toggle('deploy-pick', isPick)
+      el.classList.toggle('deploy-stack', !!this.selectedLoadoutId && !isPick && !el.classList.contains('poker-deployed'))
+      el.classList.remove('flipped')
     })
   }
 
@@ -2116,9 +2834,15 @@ export class GameApp {
       return
     }
 
-    const empty = this.state.loadout.length === 0
+    const deployed = this.state.playerUnits.filter((u) => !u.isFpsAvatar)
+    const empty = this.state.loadout.length === 0 && deployed.length === 0
     this.el.loadoutBar.classList.toggle('is-empty', empty)
     this.el.loadoutBar.classList.remove('combat-stack')
+
+    const thumbIds = new Set<string>()
+    for (const c of this.state.loadout) thumbIds.add(c.defId)
+    for (const u of deployed) thumbIds.add(u.defId)
+    prefetchModelThumbs([...thumbIds])
 
     this.state.loadout.forEach((card) => {
       const def = getUnitDef(card.defId)
@@ -2128,37 +2852,110 @@ export class GameApp {
       btn.className =
         'poker-card' +
         (this.selectedLoadoutId === card.id ? ' selected' : '')
+      btn.title = '拖到棋盘部署 · 点击选中 · 右键合成/回收'
       btn.style.setProperty('--accent', `#${def.color.toString(16).padStart(6, '0')}`)
       btn.innerHTML = this.pokerCardHtml(card)
+      this.bindPokerModel(btn, card.defId)
+
+      btn.addEventListener('pointerdown', (ev) => {
+        if (ev.button !== 0) return
+        if (this.fusing || this.state.phase !== 'shop' || this.fpsMode) return
+        ev.preventDefault()
+        ev.stopPropagation()
+        this.beginCardDrag(card.id, ev)
+      })
 
       btn.addEventListener('click', (ev) => {
+        // 拖放由 pointer 流程处理；阻止残留 click
+        ev.preventDefault()
+        ev.stopPropagation()
+      })
+
+      btn.addEventListener('contextmenu', (ev) => {
+        ev.preventDefault()
         ev.stopPropagation()
         if (this.fusing || this.state.phase !== 'shop') return
-
-        if (this.selectedLoadoutId === card.id) {
-          if (this.state.deploy(card.id)) {
-            sound.play('drop')
-            this.afterDeploySuccess()
-          } else {
-            this.refreshHudOnly()
-          }
-          return
-        }
-        this.selectedLoadoutId = card.id
-        const starTxt = card.star > 0 ? ` ${card.star}★` : ''
-        this.state.message = `已选中 ${def.name}${starTxt}，点击棋盘格子部署`
-        this.refreshHudOnly()
-        this.setDeployCamera(true)
-        this.applyLoadoutLayout(false)
+        this.cancelCardDrag()
+        this.showLoadoutCardCtxMenu(card.id, ev.clientX, ev.clientY)
       })
 
       this.el.loadoutList.appendChild(btn)
     })
 
+    for (const unit of deployed) {
+      const def = getUnitDef(unit.defId)
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.dataset.uid = unit.uid
+      btn.className = 'poker-card poker-deployed'
+      btn.title = '已上场 · 右键可合成/回收，或打开编队管理'
+      btn.style.setProperty('--accent', `#${def.color.toString(16).padStart(6, '0')}`)
+      btn.innerHTML = this.pokerDeployedHtml(unit.uid)
+      this.bindPokerModel(btn, unit.defId)
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        if (this.fusing || this.state.phase !== 'shop') return
+        if (this.selectedLoadoutId) {
+          this.selectedLoadoutId = null
+          this.setDeployCamera(false)
+          this.applyLoadoutLayout(false)
+        }
+        this.state.message = `${def.name} 已上场，右键或编队管理可撤回/合成/回收`
+        this.refreshHudOnly()
+      })
+      btn.addEventListener('contextmenu', (ev) => {
+        ev.preventDefault()
+        ev.stopPropagation()
+        if (this.fusing || this.state.phase !== 'shop') return
+        this.showBoardCtxMenu(unit.uid, ev.clientX, ev.clientY)
+      })
+      this.el.loadoutList.appendChild(btn)
+    }
+
     requestAnimationFrame(() => this.applyLoadoutLayout(false))
   }
 
-  private renderConfigCard(card: BackpackCard, mode: 'stash' | 'loadout') {
+  private bindCfgAction(btn: HTMLButtonElement, run: () => void) {
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault()
+      ev.stopPropagation()
+      if (this.state.phase !== 'shop' || this.fusing) return
+      run()
+    })
+  }
+
+  /** 回收需连点两次确认，避免误触 */
+  private bindCfgRecycle(btn: HTMLButtonElement, run: () => void) {
+    let armed = false
+    let timer: number | null = null
+    const label = btn.textContent ?? '回收'
+    const clearArm = () => {
+      armed = false
+      btn.classList.remove('cfg-act-armed')
+      btn.textContent = label
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
+    }
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault()
+      ev.stopPropagation()
+      if (this.state.phase !== 'shop' || this.fusing) return
+      if (!armed) {
+        armed = true
+        btn.classList.add('cfg-act-armed')
+        btn.textContent = '再点确认'
+        timer = window.setTimeout(clearArm, 2500)
+        return
+      }
+      clearArm()
+      run()
+    })
+    btn.addEventListener('blur', () => clearArm())
+  }
+
+  private renderConfigCard(card: BackpackCard) {
     const def = getUnitDef(card.defId)
     const stats = statsAtStar(card.defId, card.star)
     const wrap = document.createElement('div')
@@ -2168,63 +2965,129 @@ export class GameApp {
       card.star > 0
         ? `<span class="star-badge">${starLabel(card.star)}</span>`
         : `<span class="star-badge dim">基础</span>`
-    const actionLabel = mode === 'stash' ? '加入编队' : '移回仓库'
-    const loadoutFull = this.state.armySlotsLeft <= 0
+    const canFuse = this.state.canFuse(card.id)
+    const refund = this.state.recycleRefund(card.defId, card.star)
     wrap.innerHTML = `
       ${badge}
-      <span class="shape-dot" style="background:var(--accent)"></span>
+      <div class="cfg-thumb">
+        <img class="cfg-model" data-def-id="${card.defId}" alt="" draggable="false" />
+        <span class="shape-dot cfg-model-fallback" style="background:var(--accent)"></span>
+      </div>
       <strong>${def.name}</strong>
       <small>HP ${stats.maxHp} · 攻 ${stats.atk}</small>
-      <button type="button" class="cfg-action${mode === 'loadout' ? ' secondary' : ''}"${
-        mode === 'stash' && loadoutFull ? ' disabled title="编队已满（含上场）"' : ''
-      }>${mode === 'stash' && loadoutFull ? '编队已满' : actionLabel}</button>
+      <small class="cfg-hint">未上场 · 点底部条部署</small>
+      <div class="cfg-actions"></div>
+      <div class="cfg-actions cfg-actions-danger"></div>
     `
-    const actionBtn = wrap.querySelector('.cfg-action') as HTMLButtonElement
-    actionBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation()
-      if (this.state.phase !== 'shop') return
-      const ok =
-        mode === 'stash'
-          ? this.state.addToLoadout(card.id)
-          : this.state.removeFromLoadout(card.id)
-      if (ok) {
-        if (mode === 'loadout' && this.selectedLoadoutId === card.id) {
-          this.selectedLoadoutId = null
-          this.setDeployCamera(false)
-        }
-        sound.play(mode === 'stash' ? 'drop' : 'sell')
+    applyModelThumb(wrap.querySelector('img.cfg-model'), card.defId)
+    const actions = wrap.querySelector('.cfg-actions')!
+    const danger = wrap.querySelector('.cfg-actions-danger')!
+    if (canFuse) {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = 'cfg-act cfg-act-fuse'
+      b.textContent = '合成'
+      this.bindCfgAction(b, () => void this.runFuse(card.id))
+      actions.appendChild(b)
+    }
+    const recycleBtn = document.createElement('button')
+    recycleBtn.type = 'button'
+    recycleBtn.className = 'cfg-act cfg-act-recycle'
+    recycleBtn.textContent = `回收 +${refund}`
+    recycleBtn.title = '需连点两次确认'
+    this.bindCfgRecycle(recycleBtn, () => this.runRecycle(card.id))
+    danger.appendChild(recycleBtn)
+    return wrap
+  }
+
+  /** 编队区展示已上场单位 */
+  private renderConfigBoardUnit(uid: string) {
+    const unit = this.state.playerUnits.find((u) => u.uid === uid)
+    if (!unit || unit.isFpsAvatar) {
+      return document.createElement('div')
+    }
+    const def = getUnitDef(unit.defId)
+    const star = (unit.star ?? 0) as StarLevel
+    const stats = statsAtStar(unit.defId, star)
+    const wrap = document.createElement('div')
+    wrap.className = 'cfg-card cfg-card-deployed'
+    wrap.style.setProperty('--accent', `#${def.color.toString(16).padStart(6, '0')}`)
+    const badge =
+      star > 0
+        ? `<span class="star-badge">${starLabel(star)}</span>`
+        : `<span class="star-badge dim">基础</span>`
+    const canFuse = this.state.canFuseUnit(uid)
+    const refund = this.state.recycleRefund(unit.defId, star)
+    const hpTxt =
+      unit.hp < unit.maxHp ? `${Math.ceil(unit.hp)}/${unit.maxHp}` : String(unit.maxHp)
+    wrap.innerHTML = `
+      ${badge}
+      <span class="cfg-deployed-tag">上场</span>
+      <div class="cfg-thumb">
+        <img class="cfg-model" data-def-id="${unit.defId}" alt="" draggable="false" />
+        <span class="shape-dot cfg-model-fallback" style="background:var(--accent)"></span>
+      </div>
+      <strong>${def.name}</strong>
+      <small>HP ${hpTxt} · 攻 ${stats.atk}</small>
+      <small class="cfg-hint">棋盘上</small>
+      <div class="cfg-actions"></div>
+      <div class="cfg-actions cfg-actions-danger"></div>
+    `
+    applyModelThumb(wrap.querySelector('img.cfg-model'), unit.defId)
+    const actions = wrap.querySelector('.cfg-actions')!
+    const danger = wrap.querySelector('.cfg-actions-danger')!
+    const withdrawBtn = document.createElement('button')
+    withdrawBtn.type = 'button'
+    withdrawBtn.className = 'cfg-act'
+    withdrawBtn.textContent = '撤回'
+    this.bindCfgAction(withdrawBtn, () => {
+      if (this.state.withdrawToLoadout(uid)) {
+        sound.play('sell')
+        this.selectedLoadoutId = null
         this.refreshUi()
+        this.syncUnits(this.clock.elapsedTime)
       } else {
         this.refreshHudOnly()
       }
     })
-    wrap.addEventListener('contextmenu', (ev) => {
-      ev.preventDefault()
-      ev.stopPropagation()
-      if (this.state.phase !== 'shop' || this.fusing) return
-      this.showConfigCtxMenu(card.id, ev.clientX, ev.clientY)
-    })
+    actions.appendChild(withdrawBtn)
+    if (canFuse) {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = 'cfg-act cfg-act-fuse'
+      b.textContent = '合成'
+      this.bindCfgAction(b, () => void this.runFuseUnit(uid))
+      actions.appendChild(b)
+    }
+    const recycleBtn = document.createElement('button')
+    recycleBtn.type = 'button'
+    recycleBtn.className = 'cfg-act cfg-act-recycle'
+    recycleBtn.textContent = `回收 +${refund}`
+    recycleBtn.title = '需连点两次确认'
+    this.bindCfgRecycle(recycleBtn, () => this.runRecycleUnit(uid))
+    danger.appendChild(recycleBtn)
     return wrap
   }
 
   private renderConfigPanel() {
-    this.el.stashList.innerHTML = ''
     this.el.loadoutCfgList.innerHTML = ''
-    this.el.stashCount.textContent = String(this.state.stash.length)
     this.el.loadoutCfgCount.textContent = `${this.state.armyCount}/${MAX_LOADOUT}`
 
-    const stashEmpty = this.state.stash.length === 0
-    const loadoutEmpty = this.state.loadout.length === 0
-    this.el.stashEmpty.style.display = stashEmpty ? 'block' : 'none'
-    this.el.loadoutCfgEmpty.style.display = loadoutEmpty ? 'block' : 'none'
-    this.el.stashList.style.display = stashEmpty ? 'none' : 'grid'
-    this.el.loadoutCfgList.style.display = loadoutEmpty ? 'none' : 'grid'
+    const deployed = this.state.playerUnits.filter((u) => !u.isFpsAvatar)
+    const armyEmpty = this.state.loadout.length === 0 && deployed.length === 0
+    this.el.loadoutCfgEmpty.style.display = armyEmpty ? 'block' : 'none'
+    this.el.loadoutCfgList.style.display = armyEmpty ? 'none' : 'grid'
 
-    for (const card of this.state.stash) {
-      this.el.stashList.appendChild(this.renderConfigCard(card, 'stash'))
-    }
+    this.el.btnQuickFuse.disabled = this.state.phase !== 'shop' || !this.state.hasFuseReady()
+    this.el.btnQuickFuse.title = this.el.btnQuickFuse.disabled
+      ? '需 3 张同兵种同星级（编队/场上合计）'
+      : '一键合成所有可合成组（含场上单位，可连锁升星）'
+
     for (const card of this.state.loadout) {
-      this.el.loadoutCfgList.appendChild(this.renderConfigCard(card, 'loadout'))
+      this.el.loadoutCfgList.appendChild(this.renderConfigCard(card))
+    }
+    for (const u of deployed) {
+      this.el.loadoutCfgList.appendChild(this.renderConfigBoardUnit(u.uid))
     }
   }
 
@@ -2266,6 +3129,9 @@ export class GameApp {
         }
       }
       syncUnitView(view, unit, time, dt)
+      const locked =
+        this.state.playMode === 'hero' && this.state.heroAttackUid === unit.uid && unit.hp > 0
+      setUnitLockVisual(view, locked, time, !!unit.enraged)
       // 化身中隐藏棋盘模型（死亡演出除外）
       if (this.fpsMode && unit.uid === this.state.possessedUid && !view.dying) {
         view.root.visible = false
@@ -2334,8 +3200,24 @@ export class GameApp {
         if (ev.skillId === 'enrage' || ev.skillId === 'leap') {
           this.triggerAttackAnimNear(ev.x, ev.y)
         }
+        if (ev.skillId === 'hero_q') {
+          this.playHeroRollAnim()
+        }
       }
     }
+  }
+
+  /** 英雄 Q：播 Roll，时长对齐位移 0.5s */
+  private playHeroRollAnim() {
+    const hero = this.state.heroUnit
+    if (!hero) return
+    const view = this.unitViews.get(hero.uid)
+    if (!view?.character) return
+    view.character.play('Roll', 0.08, {
+      once: true,
+      force: true,
+      matchDuration: HERO_SKILLS.q.duration,
+    })
   }
 
   /** 在攻击起点附近找到人模单位并播攻击动画 */
@@ -2405,6 +3287,23 @@ export class GameApp {
       if (holdingIntro && this.state.phase === 'combat') {
         this.syncUnits(t, dt)
       } else {
+        // 英雄波间：倒计时刷怪，期间仍 tick 战斗（可移动/技能）
+        if (
+          this.state.playMode === 'hero' &&
+          this.state.phase === 'combat' &&
+          this.state.heroIntermissionLeft != null
+        ) {
+          const started = this.state.tickHeroIntermission(dt)
+          if (started) {
+            sound.play('fight')
+            this.onCombatStarted({ holdGameplay: false })
+            this.refreshHudOnly()
+            this.showToast(this.state.message)
+          } else {
+            this.refreshHudOnly()
+          }
+        }
+
         const { ended, events } = this.state.tickCombat(dt)
         const phaseNow = this.state.phase as Phase
         this.handleCombatEvents(events)
@@ -2422,6 +3321,10 @@ export class GameApp {
             this.state.playMode === 'gunner' &&
             this.state.fpsBuilding &&
             phaseNow === 'shop'
+          const heroWaveGap =
+            this.state.playMode === 'hero' &&
+            phaseNow === 'combat' &&
+            this.state.heroIntermissionLeft != null
           if (phaseNow === 'shop' || phaseNow === 'victory') {
             this.triggerWaveEndFlow()
           }
@@ -2436,8 +3339,16 @@ export class GameApp {
             this.setCrystalCamera(false)
             this.refreshUi()
             this.showToast(this.state.message)
+          } else if (heroWaveGap) {
+            // 波间不停操作：只提示，不切阶段/不关技能栏
+            if (this.state.playMode === 'hero') this.clearHeroFx()
+            sound.play('win')
+            this.refreshHudOnly()
+            this.refreshHeroSkillBar()
+            this.showToast(this.state.message)
           } else {
             if (this.fpsMode) this.leaveFps('phase')
+            if (this.state.playMode === 'hero') this.clearHeroFx()
             sound.play(phaseNow === 'defeat' ? 'lose' : 'win')
             this.setCrystalCamera(false)
             this.refreshUi()
@@ -2475,11 +3386,28 @@ export class GameApp {
       this.syncUnits(t, dt)
     }
     this.syncCrystalView(t)
+    this.syncHeroCageVisual()
+    if (this.heroCageHandle) {
+      const alive = this.heroCageHandle.update(t, dt)
+      if (!alive) {
+        this.scene.remove(this.heroCageHandle.root)
+        this.heroCageHandle.dispose()
+        this.heroCageHandle = null
+      }
+    }
+    if (this.state.playMode === 'hero') {
+      this.syncHeroAimRing()
+      this.syncHeroLockOn(t, dt)
+      if (this.state.phase === 'combat') this.refreshHeroSkillBar()
+    } else {
+      this.hideHeroLockOn()
+    }
 
     this.tickWaveEndFlow(dt)
     this.tickCombatIntro(dt)
     this.tickPlacementLayerFade(dt)
 
+    this.arenaDecor?.update(t)
     this.fx.update(dt)
 
     if (!this.el.shopModal.classList.contains('hidden')) {
@@ -2488,6 +3416,9 @@ export class GameApp {
 
     if (this.fpsMode) {
       // FPS 相机由 FpsController 每帧设置，跳过轨道控制
+    } else if (this.heroFollow && this.state.playMode === 'hero' && this.state.heroUnit) {
+      this.controls.enabled = false
+      this.updateHeroFollowCamera()
     } else if (this.cameraAnimating) {
       this.camAnimElapsed += dt
       const u = Math.min(1, this.camAnimElapsed / this.camAnimDuration)
