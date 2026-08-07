@@ -664,66 +664,119 @@ export const BOARD: BoardLayout = {
   gapZ: 1.6,
 }
 
-/** 英雄模式：9×9（南 4 行己方 + 北 5 行敌方） */
+/** 英雄模式：横向走廊棋盘示意（东西长、南北窄） */
 export const HERO_BOARD: BoardLayout = {
-  cols: 9,
-  playerRows: 4,
-  enemyRows: 5,
-  cellSize: 1.4,
-  gapZ: 0.6,
+  cols: 22,
+  playerRows: 3,
+  enemyRows: 3,
+  cellSize: 1.45,
+  gapZ: 1.4,
 }
 
-/** 英雄技能参数 */
+/**
+ * 英雄模式世界坐标（横向：X 长轴；玩家在西 −X，敌方在东 +X）。
+ * 出生/水晶/刷怪带/边界以本常量为准。
+ */
+export const HERO_ARENA = {
+  /** Z 方向半宽（窄边） */
+  halfDepth: 4.2,
+  xMin: -17.5,
+  xMax: 17.5,
+  playerCrystal: { x: -15.5, z: 0 },
+  enemyCrystal: { x: 15.5, z: 0 },
+  heroSpawn: { x: -12.5, z: 0 },
+  /** 敌水晶西侧（朝向玩家）刷怪带 */
+  enemySpawn: {
+    x: 12.2,
+    xJitter: 1.4,
+    zSpread: 3.2,
+  },
+  /** 英雄阵亡后复活秒数 */
+  reviveSec: 10,
+  /** 敌方水晶生命（可被持续输出） */
+  enemyCrystalHp: 800,
+} as const
+
+/** 英雄技能参数（等级从 0 起；0=未学习） */
 export const HERO_SKILLS = {
-  /** 被动闪避 */
-  dodgeChance: 0.5,
   /** 每秒回血 */
   regenPerSec: 5,
   /** 技能/特效主色（青色） */
   color: 0x22d3ee,
   colorSoft: 0x67e8f9,
   colorDeep: 0x0e7490,
+  /** A 键点地：锁定最近敌人的搜索半径（世界单位） */
+  attackAcquireRange: 30,
+  /**
+   * Q/W/E 升级费用（世界金币）：升到 1/2/3/4 级时的花费
+   * 按等级上涨
+   */
+  basicUpgradeCost: [10, 16, 24, 35] as const,
+  /**
+   * R 升级费用（更贵）：升到 1/2/3 级
+   * 且仅 wave >= rUnlockWave 可升级
+   */
+  ultiUpgradeCost: [28, 42, 60] as const,
+  /** R 可开始升级的波次（含本波） */
+  rUnlockWave: 10,
   q: {
     key: 'KeyQ',
-    label: '回溯跃迁',
-    distance: 5,
-    cooldown: 5,
-    /** 翻滚位移时长（秒） */
+    label: '时间漫游',
+    maxLevel: 4,
+    /** 世界单位距离：650/700/750/800 → ÷100 */
+    distance: [6.5, 7.0, 7.5, 8.0] as const,
+    cooldown: [9, 8, 7, 6] as const,
+    /** 翻滚位移时长（秒，固定） */
     duration: 0.5,
     /** 血量采样回溯窗口（秒） */
     hpRewindSec: 2,
   },
   w: {
     key: 'KeyW',
-    label: '迟滞力场',
-    /** 与 R 同范围 */
-    radius: 5.5,
+    label: '时间膨胀',
+    maxLevel: 4,
+    /** 作用范围（固定 700 → 7.0） */
+    radius: 7.0,
     slowMul: 0.4,
-    duration: 3.5,
-    cooldown: 8,
+    duration: [2, 3, 4, 5] as const,
+    cooldown: [9, 8, 7, 6] as const,
   },
   e: {
     key: 'KeyE',
     label: '闪避',
+    maxLevel: 4,
     passive: true as const,
+    dodgeChance: [0.5, 0.6, 0.7, 0.8] as const,
   },
   r: {
     key: 'KeyR',
     label: '禁锢穹顶',
-    /** 瞄准/罩体半径（世界单位，落在 4～7） */
+    maxLevel: 3,
+    /** 瞄准/罩体半径（固定） */
     radius: 5.5,
-    duration: 5,
+    duration: [5, 6, 7] as const,
     cooldown: 18,
     /** 半球竖直压扁（1=正半球）；底边贴地，只把顶压矮 */
     domeHeight: 0.88,
-    /** 英雄在罩内移速倍率（加快 1 倍 → 2） */
-    insideMoveSpeedMul: 2,
-    /** 英雄在罩内技能冷却流逝倍率（加快 0.5 倍 → 1.5） */
-    insideCooldownRateMul: 1.5,
+    /** 英雄在罩内移速倍率（加快 2 倍 → 3） */
+    insideMoveSpeedMul: 3,
+    /** 英雄在罩内技能冷却流逝倍率（加快 1 倍 → 2） */
+    insideCooldownRateMul: 2,
   },
   /** 波间自动开战间隔（秒） */
   intermissionSec: 2.5,
 } as const
+
+export type HeroSkillId = 'q' | 'w' | 'e' | 'r'
+
+/** 升到 nextLevel（1-based）所需金币；满级或非法返回 null */
+export function heroSkillUpgradeCost(skill: HeroSkillId, currentLevel: number): number | null {
+  const max =
+    skill === 'r' ? HERO_SKILLS.r.maxLevel : HERO_SKILLS[skill].maxLevel
+  if (currentLevel < 0 || currentLevel >= max) return null
+  const table = skill === 'r' ? HERO_SKILLS.ultiUpgradeCost : HERO_SKILLS.basicUpgradeCost
+  return table[currentLevel] ?? null
+}
 
 /** FPS 化身（枪兵） */
 export const FPS = {
@@ -754,7 +807,7 @@ export const GUNNER_BUILD_SLOTS = PLAYER_CARDS
 export const START_GOLD = 20
 export const MAX_WAVE = WAVES.length
 /** 编队总名额：手牌 + 上场单位合计上限（不含临时枪兵化身） */
-export const MAX_LOADOUT = 7
+export const MAX_LOADOUT = 9
 /** 首次开战后，准备阶段自动开战倒计时（秒） */
 export const PREP_COUNTDOWN_SEC = 30
 

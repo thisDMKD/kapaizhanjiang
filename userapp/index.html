@@ -184,9 +184,9 @@
 
           <div class="cfg-columns cfg-columns-single">
             <section class="cfg-section">
-              <h3 class="cfg-title">编队 <span id="loadout-cfg-count" class="cfg-count">0/7</span></h3>
+              <h3 class="cfg-title">编队 <span id="loadout-cfg-count" class="cfg-count">0/9</span></h3>
               <div id="loadout-cfg-list" class="cfg-card-grid"></div>
-              <p id="loadout-cfg-empty" class="cfg-empty">编队为空，去商店购买（未上场+上场合计最多 7）</p>
+              <p id="loadout-cfg-empty" class="cfg-empty">编队为空，去商店购买（未上场+上场合计最多 9）</p>
             </section>
           </div>
         </div>
@@ -240,7 +240,7 @@
             <button type="button" class="home-mode-card" id="btn-mode-hero" data-mode="hero">
               <span class="home-mode-tag">单人冲锋</span>
               <strong>英雄模式</strong>
-              <small>选一名英雄亲自作战，右键移动攻击，用技能清波</small>
+              <small>横向推塔：打掉敌水晶或清完波次；阵亡 10 秒复活</small>
             </button>
           </div>
           <button type="button" id="btn-how-to-play" class="home-howto-btn">玩法介绍</button>
@@ -259,26 +259,42 @@
 
       <!-- 英雄技能栏 -->
       <div id="hero-skill-bar" class="hero-skill-bar hidden" aria-hidden="true">
-        <button type="button" class="hero-skill" data-skill="q" title="Q 回溯跃迁">
-          <span class="hero-skill-key">Q</span>
-          <span class="hero-skill-name">跃迁</span>
-          <span class="hero-skill-cd" data-cd="q"></span>
-        </button>
-        <button type="button" class="hero-skill" data-skill="w" title="W 迟滞力场">
-          <span class="hero-skill-key">W</span>
-          <span class="hero-skill-name">减速</span>
-          <span class="hero-skill-cd" data-cd="w"></span>
-        </button>
-        <button type="button" class="hero-skill is-passive" data-skill="e" title="被动：50% 闪避" disabled>
-          <span class="hero-skill-key">E</span>
-          <span class="hero-skill-name">闪避</span>
-          <span class="hero-skill-passive">50%</span>
-        </button>
-        <button type="button" class="hero-skill" data-skill="r" title="R 禁锢穹顶">
-          <span class="hero-skill-key">R</span>
-          <span class="hero-skill-name">禁锢</span>
-          <span class="hero-skill-cd" data-cd="r"></span>
-        </button>
+        <div class="hero-skill-slot" data-slot="q">
+          <button type="button" class="hero-skill-up" data-upgrade="q" title="升级" aria-label="升级 Q">+</button>
+          <button type="button" class="hero-skill" data-skill="q" title="Q 时间漫游">
+            <span class="hero-skill-key">Q</span>
+            <span class="hero-skill-name">漫游</span>
+            <span class="hero-skill-lv" data-lv="q">Lv0</span>
+            <span class="hero-skill-cd" data-cd="q"></span>
+          </button>
+        </div>
+        <div class="hero-skill-slot" data-slot="w">
+          <button type="button" class="hero-skill-up" data-upgrade="w" title="升级" aria-label="升级 W">+</button>
+          <button type="button" class="hero-skill" data-skill="w" title="W 时间膨胀">
+            <span class="hero-skill-key">W</span>
+            <span class="hero-skill-name">膨胀</span>
+            <span class="hero-skill-lv" data-lv="w">Lv0</span>
+            <span class="hero-skill-cd" data-cd="w"></span>
+          </button>
+        </div>
+        <div class="hero-skill-slot" data-slot="e">
+          <button type="button" class="hero-skill-up" data-upgrade="e" title="升级" aria-label="升级 E">+</button>
+          <button type="button" class="hero-skill is-passive" data-skill="e" title="被动闪避" disabled>
+            <span class="hero-skill-key">E</span>
+            <span class="hero-skill-name">闪避</span>
+            <span class="hero-skill-lv" data-lv="e">Lv0</span>
+            <span class="hero-skill-passive" data-passive="e">—</span>
+          </button>
+        </div>
+        <div class="hero-skill-slot" data-slot="r">
+          <button type="button" class="hero-skill-up" data-upgrade="r" title="升级大招（第10波后）" aria-label="升级 R">+</button>
+          <button type="button" class="hero-skill" data-skill="r" title="R 禁锢穹顶">
+            <span class="hero-skill-key">R</span>
+            <span class="hero-skill-name">禁锢</span>
+            <span class="hero-skill-lv" data-lv="r">Lv0</span>
+            <span class="hero-skill-cd" data-cd="r"></span>
+          </button>
+        </div>
       </div>
 
       <div id="howto-modal" class="howto-modal hidden" aria-hidden="true">
@@ -305,7 +321,7 @@
               <h3>三种玩法有什么不同</h3>
               <p><b>军团模式</b>：你从高处看整片战场，摆好兵后开战，士兵会自己走路、自己打架，你主要管买什么、放哪里。</p>
               <p><b>枪兵模式</b>：你变成一名枪兵走进战场。先用视角把兵放好，开战时自己开枪打怪。阵亡后本视角结束；清完一波会回到整备，继续准备下一波。</p>
-              <p><b>英雄模式</b>：选一名英雄出战（暂无商店编队）。镜头跟随英雄；右键地面移动、右键敌人攻击；Q 跃迁回溯血量、W 范围减速、E 被动闪避、R 禁锢穹顶。清波后约 2.5 秒自动进入下一波。</p>
+              <p><b>英雄模式</b>：横向长条战场，西侧我方水晶、东侧敌方水晶。出生在我方水晶旁，敌人从敌水晶前方刷新。推倒敌方水晶或清完全部波次即胜；我方水晶碎即败。英雄阵亡后约 10 秒在水晶旁复活。右键移动/攻击，A+左键锁定；Q/W/E/R 技能。</p>
             </section>
             <section class="howto-sec">
               <h3>战场上要注意</h3>

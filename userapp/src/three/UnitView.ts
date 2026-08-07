@@ -258,6 +258,11 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
         // 翻滚已结束但 current 仍停在 roll → 立刻还原移动/待机
         if (moving) playRun(0.12)
         else view.character.play('Idle_Gun', 0.12)
+      } else if (cur.includes('interact') && view.character.isCurrentPlaying()) {
+        // R 施法 Interact 进行中
+      } else if (cur.includes('interact')) {
+        if (moving) playRun(0.12)
+        else view.character.play('Idle_Gun', 0.12)
       } else if (inAttack && view.character.isCurrentPlaying()) {
         // 攻击进行中：若已取消挥击并开始移动，打断攻击切跑步
         if (moving && !unit.attackSwing) {
@@ -363,6 +368,7 @@ export function triggerUnitAttackAnim(view: UnitView) {
         cur.includes('punch') ||
         cur.includes('kick') ||
         cur.includes('roll') ||
+        cur.includes('interact') ||
         cur.includes('sword')
       ) {
         return

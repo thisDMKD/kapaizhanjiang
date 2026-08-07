@@ -3502,8 +3502,8 @@ body.fuse-lock #fuse-overlay {
   transform: translateX(-50%);
   z-index: 28;
   display: flex;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 12px;
+  padding: 18px 14px 10px;
   border-radius: 16px;
   border: 1px solid rgba(148, 163, 184, 0.28);
   background: rgba(15, 23, 42, 0.82);
@@ -3516,10 +3516,52 @@ body.fuse-lock #fuse-overlay {
   display: none;
 }
 
+.hero-skill-slot {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.hero-skill-up {
+  position: absolute;
+  top: -14px;
+  z-index: 2;
+  width: 26px;
+  height: 22px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(250, 204, 21, 0.55);
+  background: linear-gradient(180deg, #facc15, #ca8a04);
+  color: #1c1917;
+  font: inherit;
+  font-size: 1rem;
+  font-weight: 900;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
+}
+
+.hero-skill-up:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.hero-skill-up:disabled,
+.hero-skill-up.is-locked,
+.hero-skill-up.is-max {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hero-skill-up.is-poor:not(:disabled) {
+  opacity: 0.45;
+  filter: grayscale(0.4);
+}
+
 .hero-skill {
   position: relative;
   width: 72px;
-  height: 72px;
+  height: 76px;
   border-radius: 14px;
   border: 1px solid rgba(56, 189, 248, 0.4);
   background: linear-gradient(160deg, rgba(30, 58, 78, 0.95), rgba(15, 23, 42, 0.95));
@@ -3530,8 +3572,14 @@ body.fuse-lock #fuse-overlay {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
+  gap: 1px;
   overflow: hidden;
+  padding-bottom: 2px;
+}
+
+.hero-skill.is-unlearned {
+  opacity: 0.55;
+  filter: grayscale(0.35);
 }
 
 .hero-skill:hover:not(:disabled) {
@@ -3554,6 +3602,12 @@ body.fuse-lock #fuse-overlay {
   box-shadow: 0 0 0 2px rgba(103, 232, 249, 0.45);
 }
 
+/* A ???????????? */
+body.hero-a-pending,
+body.hero-a-pending canvas {
+  cursor: crosshair !important;
+}
+
 .hero-skill-key {
   font-weight: 800;
   font-size: 0.95rem;
@@ -3561,8 +3615,15 @@ body.fuse-lock #fuse-overlay {
 }
 
 .hero-skill-name {
-  font-size: 0.72rem;
+  font-size: 0.68rem;
   color: #bae6fd;
+}
+
+.hero-skill-lv {
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: #94a3b8;
+  letter-spacing: 0.02em;
 }
 
 .hero-skill-cd,
@@ -3578,8 +3639,7 @@ body.fuse-lock #fuse-overlay {
   pointer-events: none;
 }
 
-.hero-skill-cd:empty,
-.hero-skill-passive:empty {
+.hero-skill-cd:empty {
   display: none;
 }
 

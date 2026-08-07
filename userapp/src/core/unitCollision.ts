@@ -31,14 +31,14 @@ export function unitAimHeight(def: UnitDef): number {
 }
 
 export function unitRadiusByDefId(defId: string): number {
-  if (defId === 'crystal') return 1.15
+  if (defId === 'crystal' || defId === 'enemy_crystal') return 1.15
   return unitCollisionRadius(getUnitDef(defId))
 }
 
 type PosUnit = { uid: string; defId: string; x: number; y: number; hp: number }
 
 function isFixedCollider(u: PosUnit): boolean {
-  return u.uid === 'crystal' || isTurretId(u.defId)
+  return u.uid === 'crystal' || u.uid === 'enemy_crystal' || isTurretId(u.defId)
 }
 
 /**
@@ -48,10 +48,14 @@ function isFixedCollider(u: PosUnit): boolean {
  */
 export function resolveUnitCollisions(
   units: PosUnit[],
-  options?: { iterations?: number; includeCrystal?: PosUnit },
+  options?: { iterations?: number; includeCrystal?: PosUnit; includeCrystals?: PosUnit[] },
 ): boolean {
   const list = units.filter((u) => u.hp > 0)
-  if (options?.includeCrystal && options.includeCrystal.hp > 0) {
+  if (options?.includeCrystals?.length) {
+    for (const c of options.includeCrystals) {
+      if (c.hp > 0) list.push(c)
+    }
+  } else if (options?.includeCrystal && options.includeCrystal.hp > 0) {
     list.push(options.includeCrystal)
   }
   const iterations = options?.iterations ?? 5

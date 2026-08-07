@@ -1,7 +1,9 @@
 import {
   BOARD,
   HERO_BOARD,
+  HERO_ARENA,
   HERO_SKILLS,
+  heroSkillUpgradeCost,
   getUnitDef,
   isTurretId,
   PLAYER_CARDS,
@@ -17,6 +19,7 @@ import {
   PREP_COUNTDOWN_SEC,
   enemyWaveStatMul,
   type BoardLayout,
+  type HeroSkillId,
   type StarLevel,
   type Team,
   type UnitDef,
@@ -250,8 +253,12 @@ export class GameState {
   shop: ShopOffer[] = []
   playerUnits: UnitInstance[] = []
   enemyUnits: UnitInstance[] = []
-  /** 守护水晶（跨波保留血量） */
+  /** 守护水晶（跨波保留血量；英雄模式为我方水晶） */
   crystal: UnitInstance = this.createCrystal()
+  /** 英雄模式：敌方水晶（推塔目标） */
+  enemyCrystal: UnitInstance | null = null
+  /** 英雄阵亡复活倒计时（秒）；null 表示未在复活 */
+  heroReviveLeft: number | null = null
   occupied = new Set<string>()
   message = '选择模式开始游戏'
 
@@ -283,10 +290,14 @@ export class GameState {
   heroMoveTarget: { x: number; y: number } | null = null
   /** 右键锁定攻击目标 */
   heroAttackUid: string | null = null
+  /** A 键攻击指令待命（下次左键锁定/索敌） */
+  heroAttackPending = false
   /** 技能冷却 */
   heroCdQ = 0
   heroCdW = 0
   heroCdR = 0
+  /** 技能等级：0=未学习；Q/W/E 最高 4，R 最高 3 */
+  heroSkillLv: Record<HeroSkillId, number> = { q: 0, w: 0, e: 0, r: 0 }
   /** R 瞄准中 */
   heroAimingR = false
   /** 禁锢罩运行时 */
@@ -554,10 +565,17 @@ export class GameState {
   /** 单位圆盘碰撞分离（战斗中调用） */
   resolveLivingCollisions(withCrystal = false) {
     const units = [...this.playerUnits, ...this.enemyUnits]
-    resolveUnitCollisions(units, {
-      iterations: 4,
-      includeCrystal: withCrystal ? this.crystal : undefined,
-    })
+    if (this.playMode === 'hero') {
+      const crystals: UnitInstance[] = []
+      if (this.crystal.hp > 0) crystals.push(this.crystal)
+      if (this.enemyCrystal && this.enemyCrystal.hp > 0) crystals.push(this.enemyCrystal)
+      resolveUnitCollisions(units, { iterations: 4, includeCrystals: crystals })
+    } else {
+      resolveUnitCollisions(units, {
+        iterations: 4,
+        includeCrystal: withCrystal ? this.crystal : undefined,
+      })
+    }
     if (this.possessedUid) this.clampPossessedPosition()
   }
 
@@ -574,6 +592,29 @@ export class GameState {
       y: CRYSTAL_ZONE.originZ,
       cooldown: 0,
     }
+  }
+
+  private createEnemyCrystal(): UnitInstance {
+    return {
+      uid: 'enemy_crystal',
+      defId: CRYSTAL_DEF.id,
+      team: 'enemy',
+      star: 0,
+      hp: HERO_ARENA.enemyCrystalHp,
+      maxHp: HERO_ARENA.enemyCrystalHp,
+      atk: 0,
+      x: HERO_ARENA.enemyCrystal.x,
+      y: HERO_ARENA.enemyCrystal.z,
+      cooldown: 0,
+    }
+  }
+
+  private placeHeroCrystals() {
+    this.crystal.x = HERO_ARENA.playerCrystal.x
+    this.crystal.y = HERO_ARENA.playerCrystal.z
+    this.crystal.hp = this.crystal.maxHp
+    this.crystal.cooldown = 0
+    this.enemyCrystal = this.createEnemyCrystal()
   }
 
   private key(col: number, row: number) {
@@ -1071,6 +1112,39 @@ export class GameState {
     const waveDef = WAVES[this.wave - 1]
     if (!waveDef) return
 
+    const { hpMul, atkMul } = enemyWaveStatMul(this.wave)
+
+    if (this.playMode === 'hero') {
+      const band = HERO_ARENA.enemySpawn
+      let spawned = 0
+      const maxSpawn = 28
+      for (const group of waveDef.enemies) {
+        for (let n = 0; n < group.count; n++) {
+          if (spawned >= maxSpawn) break
+          const def = getUnitDef(group.unitId)
+          const maxHp = Math.max(1, Math.round(def.maxHp * hpMul))
+          const atk = Math.max(1, Math.round(def.atk * atkMul))
+          const x = band.x + (Math.random() * 2 - 1) * band.xJitter
+          const y = band.zSpread * (Math.random() * 2 - 1)
+          this.enemyUnits.push({
+            uid: nextUid(),
+            defId: group.unitId,
+            team: 'enemy',
+            star: 0,
+            hp: maxHp,
+            maxHp,
+            atk,
+            x: Math.max(HERO_ARENA.xMin + 1.2, Math.min(HERO_ARENA.xMax - 1.2, x)),
+            y: Math.max(-HERO_ARENA.halfDepth, Math.min(HERO_ARENA.halfDepth, y)),
+            cooldown: Math.random() * 0.4,
+            skills: skillsForEnemy(group.unitId, this.wave),
+          })
+          spawned++
+        }
+      }
+      return
+    }
+
     const board = getActiveBoard()
     const slots: { col: number; row: number }[] = []
     for (let row = 0; row < board.enemyRows; row++) {
@@ -1083,7 +1157,6 @@ export class GameState {
       ;[slots[i], slots[j]] = [slots[j], slots[i]]
     }
 
-    const { hpMul, atkMul } = enemyWaveStatMul(this.wave)
     let slotIdx = 0
     for (const group of waveDef.enemies) {
       for (let n = 0; n < group.count; n++) {
@@ -1117,10 +1190,7 @@ export class GameState {
   startHeroRun(defId: string): boolean {
     if (this.playMode !== 'hero') return false
     const def = getUnitDef(defId)
-    const board = getActiveBoard()
-    const col = Math.floor((board.cols - 1) / 2)
-    const row = 1
-    const pos = cellToWorld(col, row, 'player')
+    const spawn = HERO_ARENA.heroSpawn
     const hero: UnitInstance = {
       uid: nextUid(),
       defId,
@@ -1129,11 +1199,9 @@ export class GameState {
       hp: def.maxHp,
       maxHp: def.maxHp,
       atk: def.atk,
-      x: pos.x,
-      y: pos.y,
+      x: spawn.x,
+      y: spawn.z,
       cooldown: 0,
-      col,
-      row,
     }
     this.playerUnits = [hero]
     this.heroUid = hero.uid
@@ -1142,63 +1210,176 @@ export class GameState {
     this.heroCdQ = 0
     this.heroCdW = 0
     this.heroCdR = 0
+    this.heroSkillLv = { q: 0, w: 0, e: 0, r: 0 }
+    this.heroReviveLeft = null
     this.clearHeroFieldEffects()
+    this.placeHeroCrystals()
     this.heroHpHistory = [hero.hp]
     this.heroHpSampleAcc = 0
     this.heroIntermissionLeft = null
     this.hasFoughtOnce = true
     this.spawnWaveEnemies()
     this.phase = 'combat'
-    this.message = `英雄模式 · ${def.name} 出战！右键移动/攻击`
+    this.message = `英雄模式 · ${def.name} 出战！花金币升级技能（R 需第 ${HERO_SKILLS.rUnlockWave} 波）`
     return true
   }
 
-  /** 右键地面：移动（取消攻击挥击） */
+  /** 右键地面：移动（取消攻击挥击；清除 A 键待命） */
   heroCommandMove(x: number, y: number) {
     if (this.playMode !== 'hero' || this.phase !== 'combat') return
     if (!this.heroUnit || this.heroUnit.hp <= 0) return
+    if (this.heroReviveLeft != null) return
     if (this.heroDash) return
     this.cancelAttackSwing(this.heroUnit)
     this.heroMoveTarget = { x, y }
     this.heroAttackUid = null
     this.heroAimingR = false
+    this.heroAttackPending = false
   }
 
-  /** 右键敌人：锁定攻击 */
+  /** 右键 / A+左键敌人：锁定攻击（含敌方水晶） */
   heroCommandAttack(uid: string) {
     if (this.playMode !== 'hero' || this.phase !== 'combat') return
     if (!this.heroUnit || this.heroUnit.hp <= 0) return
     if (this.heroDash) return
+    if (this.heroReviveLeft != null) return
+    if (uid === 'enemy_crystal') {
+      if (!this.enemyCrystal || this.enemyCrystal.hp <= 0) return
+      this.heroAttackUid = uid
+      this.heroMoveTarget = null
+      this.heroAttackPending = false
+      this.heroAimingR = false
+      return
+    }
     const foe = this.enemyUnits.find((e) => e.uid === uid && e.hp > 0)
     if (!foe) return
     this.heroAttackUid = uid
     this.heroMoveTarget = null
+    this.heroAttackPending = false
+    this.heroAimingR = false
   }
 
-  /** S：取消移动 / 攻击锁定 / 挥击 / R 瞄准 / 翻滚 */
+  /** A：进入攻击指令待命（再按取消） */
+  beginHeroAttackPending() {
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return
+    if (!this.heroUnit || this.heroUnit.hp <= 0) return
+    if (this.heroDash) return
+    this.heroAimingR = false
+    this.heroAttackPending = true
+  }
+
+  cancelHeroAttackPending() {
+    this.heroAttackPending = false
+  }
+
+  /**
+   * A+左键点地：在点击点附近索敌并锁定攻击。
+   * @returns 是否成功锁定
+   */
+  heroCommandAttackNear(x: number, y: number, range: number = HERO_SKILLS.attackAcquireRange): boolean {
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return false
+    if (!this.heroUnit || this.heroUnit.hp <= 0) return false
+    if (this.heroDash) return false
+    let bestUid: string | null = null
+    let bestD = range
+    for (const e of this.enemyUnits) {
+      if (e.hp <= 0) continue
+      const d = Math.hypot(e.x - x, e.y - y)
+      if (d <= bestD) {
+        bestD = d
+        bestUid = e.uid
+      }
+    }
+    if (this.enemyCrystal && this.enemyCrystal.hp > 0) {
+      const d = Math.hypot(this.enemyCrystal.x - x, this.enemyCrystal.y - y)
+      if (d <= bestD) {
+        bestD = d
+        bestUid = this.enemyCrystal.uid
+      }
+    }
+    this.heroAttackPending = false
+    if (!bestUid) return false
+    this.heroCommandAttack(bestUid)
+    return true
+  }
+
+  /** S：取消移动 / 攻击锁定 / 挥击 / R 瞄准 / A 待命 / 翻滚 */
   heroCancelAll() {
     if (this.playMode !== 'hero') return
     const hero = this.heroUnit
     this.heroMoveTarget = null
     this.heroAttackUid = null
     this.heroAimingR = false
+    this.heroAttackPending = false
     this.heroDash = null
     if (hero) this.cancelAttackSwing(hero)
   }
 
-  /** Q：翻滚位移 0.5s 到达目标点，并回溯血量 */
+  /** 当前技能等级（0=未学） */
+  heroSkillLevel(skill: HeroSkillId): number {
+    return this.heroSkillLv[skill] ?? 0
+  }
+
+  /** 升到下一级所需金币；不可升返回 null */
+  heroUpgradeCost(skill: HeroSkillId): number | null {
+    return heroSkillUpgradeCost(skill, this.heroSkillLevel(skill))
+  }
+
+  /** 是否允许升级（波次/满级/模式） */
+  canUpgradeHeroSkill(skill: HeroSkillId): boolean {
+    if (this.playMode !== 'hero') return false
+    if (this.phase !== 'combat' && this.phase !== 'victory') return false
+    if (skill === 'r' && this.wave < HERO_SKILLS.rUnlockWave) return false
+    return this.heroUpgradeCost(skill) != null
+  }
+
+  /**
+   * 花费金币升级技能一级。
+   * @returns 是否成功
+   */
+  upgradeHeroSkill(skill: HeroSkillId): boolean {
+    if (!this.canUpgradeHeroSkill(skill)) {
+      if (skill === 'r' && this.wave < HERO_SKILLS.rUnlockWave) {
+        this.message = `大招需第 ${HERO_SKILLS.rUnlockWave} 波后才能学习`
+      } else if (this.heroUpgradeCost(skill) == null) {
+        this.message = '该技能已满级'
+      }
+      return false
+    }
+    const cost = this.heroUpgradeCost(skill)!
+    if (this.gold < cost) {
+      this.message = `金币不足（需要 ${cost}）`
+      return false
+    }
+    this.gold -= cost
+    this.heroSkillLv[skill] += 1
+    const lv = this.heroSkillLv[skill]
+    const name = HERO_SKILLS[skill].label
+    this.message = `${name} 升至 ${lv} 级（-${cost} 金）`
+    return true
+  }
+
+  /** Q：时间漫游 — 翻滚位移并回溯血量 */
   castHeroQ(dirX: number, dirZ: number): CombatEvent[] {
     const events: CombatEvent[] = []
     if (this.playMode !== 'hero' || this.phase !== 'combat') return events
     const hero = this.heroUnit
+    const lv = this.heroSkillLevel('q')
+    if (lv <= 0) {
+      this.message = '尚未学习时间漫游'
+      return events
+    }
     if (!hero || hero.hp <= 0 || this.heroCdQ > 0 || this.heroDash) return events
     this.cancelAttackSwing(hero)
     this.heroAttackUid = null
     this.heroMoveTarget = null
     this.heroAimingR = false
+    this.heroAttackPending = false
+    const dist = HERO_SKILLS.q.distance[lv - 1]
+    const cd = HERO_SKILLS.q.cooldown[lv - 1]
     const len = Math.hypot(dirX, dirZ) || 1
-    const dx = (dirX / len) * HERO_SKILLS.q.distance
-    const dy = (dirZ / len) * HERO_SKILLS.q.distance
+    const dx = (dirX / len) * dist
+    const dy = (dirZ / len) * dist
     const fromX = hero.x
     const fromY = hero.y
     let toX = fromX + dx
@@ -1231,7 +1412,7 @@ export class GameState {
       elapsed: 0,
       duration: HERO_SKILLS.q.duration,
     }
-    this.heroCdQ = HERO_SKILLS.q.cooldown
+    this.heroCdQ = cd
     events.push({
       type: 'skill',
       skillId: 'hero_q',
@@ -1247,14 +1428,22 @@ export class GameState {
     return events
   }
 
-  /** W：脚下范围减速（半径与 R 相同） */
+  /** W：时间膨胀 — 脚下范围减速 */
   castHeroW(): CombatEvent[] {
     const events: CombatEvent[] = []
     if (this.playMode !== 'hero' || this.phase !== 'combat') return events
     const hero = this.heroUnit
+    const lv = this.heroSkillLevel('w')
+    if (lv <= 0) {
+      this.message = '尚未学习时间膨胀'
+      return events
+    }
     if (!hero || hero.hp <= 0 || this.heroCdW > 0) return events
     this.cancelAttackSwing(hero)
-    const { radius, slowMul, duration, cooldown } = HERO_SKILLS.w
+    const radius = HERO_SKILLS.w.radius
+    const slowMul = HERO_SKILLS.w.slowMul
+    const duration = HERO_SKILLS.w.duration[lv - 1]
+    const cooldown = HERO_SKILLS.w.cooldown[lv - 1]
     for (const e of this.enemyUnits) {
       if (e.hp <= 0) continue
       if (Math.hypot(e.x - hero.x, e.y - hero.y) <= radius) {
@@ -1277,6 +1466,11 @@ export class GameState {
   beginHeroRAim() {
     if (this.playMode !== 'hero' || this.phase !== 'combat') return
     if (!this.heroUnit || this.heroUnit.hp <= 0 || this.heroCdR > 0) return
+    if (this.heroSkillLevel('r') <= 0) {
+      this.message = '尚未学习禁锢穹顶'
+      return
+    }
+    this.heroAttackPending = false
     this.heroAimingR = true
   }
 
@@ -1290,7 +1484,8 @@ export class GameState {
     if (!this.heroAimingR) return events
     if (this.playMode !== 'hero' || this.phase !== 'combat') return events
     const hero = this.heroUnit
-    if (!hero || hero.hp <= 0 || this.heroCdR > 0) {
+    const lv = this.heroSkillLevel('r')
+    if (!hero || hero.hp <= 0 || this.heroCdR > 0 || lv <= 0) {
       this.heroAimingR = false
       return events
     }
@@ -1298,11 +1493,17 @@ export class GameState {
       x,
       y,
       radius: HERO_SKILLS.r.radius,
-      left: HERO_SKILLS.r.duration,
+      left: HERO_SKILLS.r.duration[lv - 1],
     }
     this.heroCdR = HERO_SKILLS.r.cooldown
     this.heroAimingR = false
     this.cancelAttackSwing(hero)
+    const fdx = x - hero.x
+    const fdy = y - hero.y
+    if (Math.hypot(fdx, fdy) > 0.05) {
+      hero.faceDx = fdx
+      hero.faceDz = fdy
+    }
     events.push({
       type: 'skill',
       skillId: 'hero_r',
@@ -1336,6 +1537,11 @@ export class GameState {
   }
 
   private clampHeroToBoard(hero: UnitInstance) {
+    if (this.playMode === 'hero') {
+      hero.x = Math.max(HERO_ARENA.xMin, Math.min(HERO_ARENA.xMax, hero.x))
+      hero.y = Math.max(-HERO_ARENA.halfDepth, Math.min(HERO_ARENA.halfDepth, hero.y))
+      return
+    }
     const b = getActiveBoard()
     const halfW = ((b.cols - 1) / 2) * b.cellSize + b.cellSize * 0.45
     const north = b.gapZ / 2 + b.enemyRows * b.cellSize + b.cellSize * 0.2
@@ -1372,11 +1578,16 @@ export class GameState {
 
     // 攻击优先
     if (this.heroAttackUid) {
-      const target = this.enemyUnits.find((e) => e.uid === this.heroAttackUid && e.hp > 0)
+      const target =
+        this.heroAttackUid === 'enemy_crystal'
+          ? this.enemyCrystal && this.enemyCrystal.hp > 0
+            ? this.enemyCrystal
+            : null
+          : this.enemyUnits.find((e) => e.uid === this.heroAttackUid && e.hp > 0) ?? null
       if (!target) {
         this.heroAttackUid = null
       } else if (!inAttackReach(hero.x, hero.y, def, target.x, target.y, target.defId)) {
-        this.moveToEngage(hero, target, def, dt, false, moveSpeed)
+        this.moveToEngage(hero, target, def, dt, target.uid === 'enemy_crystal', moveSpeed)
       } else {
         this.applyAllySeparation(hero, def, 0.22, dt)
         this.setFacing(hero, target.x, target.y)
@@ -1466,6 +1677,7 @@ export class GameState {
   clearHeroFieldEffects() {
     this.heroCage = null
     this.heroAimingR = false
+    this.heroAttackPending = false
     this.heroDash = null
     this.pendingShots = []
     const all = [...this.playerUnits, ...this.enemyUnits]
@@ -1506,6 +1718,7 @@ export class GameState {
     if (this.playMode === 'hero') {
       this.tickHeroCooldowns(dt)
       this.tickHeroCage(dt)
+      this.tickHeroRevive(dt)
     }
 
     // 先结算已到达的弹道
@@ -1522,10 +1735,30 @@ export class GameState {
     this.tickBurns(dt, events)
     this.tickStatusTimers(dt)
 
-    this.resolveLivingCollisions(false)
+    this.resolveLivingCollisions(this.playMode === 'hero')
 
     this.enemyUnits = this.enemyUnits.filter((u) => u.hp > 0)
     this.rebuildOccupied()
+
+    if (this.playMode === 'hero') {
+      // 我方水晶碎 → 立刻失败
+      if (this.crystal.hp <= 0) {
+        this.phase = 'defeat'
+        this.message = '我方水晶被摧毁……点击重开'
+        return { ended: true, events }
+      }
+      // 敌方水晶碎 → 胜利
+      if (this.enemyCrystal && this.enemyCrystal.hp <= 0) {
+        this.phase = 'victory'
+        this.message = '敌方水晶崩碎！胜利！'
+        return { ended: true, events }
+      }
+      // 英雄阵亡：进入复活，不立刻失败
+      const hero = this.heroUnit
+      if (hero && hero.hp <= 0 && this.heroReviveLeft == null) {
+        this.beginHeroRevive()
+      }
+    }
 
     const livingPlayers = this.playerUnits.filter((u) => u.hp > 0)
 
@@ -1539,14 +1772,47 @@ export class GameState {
     }
     if (livingPlayers.length === 0) {
       if (this.playMode === 'hero') {
-        this.phase = 'defeat'
-        this.message = '英雄阵亡……点击重开'
-        return { ended: true, events }
+        // 复活倒计时中：战场继续，等复活
+        return { ended: false, events }
       }
       this.enterBaseDefense()
       return { ended: false, events }
     }
     return { ended: false, events }
+  }
+
+  private beginHeroRevive() {
+    const hero = this.heroUnit
+    if (!hero) return
+    this.heroReviveLeft = HERO_ARENA.reviveSec
+    this.heroAttackUid = null
+    this.heroMoveTarget = null
+    this.heroDash = null
+    this.heroAimingR = false
+    this.heroAttackPending = false
+    this.cancelAttackSwing(hero)
+    this.message = `英雄阵亡！${HERO_ARENA.reviveSec}s 后在水晶旁复活`
+  }
+
+  private tickHeroRevive(dt: number) {
+    if (this.heroReviveLeft == null) return
+    this.heroReviveLeft -= dt
+    if (this.heroReviveLeft > 0) return
+    this.heroReviveLeft = null
+    const hero = this.heroUnit
+    if (!hero) return
+    hero.hp = hero.maxHp
+    hero.x = HERO_ARENA.heroSpawn.x
+    hero.y = HERO_ARENA.heroSpawn.z
+    hero.cooldown = 0
+    delete hero.attackSwing
+    delete hero.stunLeft
+    delete hero.slowLeft
+    delete hero.slowMul
+    delete hero.burn
+    delete hero.poison
+    this.heroHpHistory = [hero.hp]
+    this.message = '英雄已复活！'
   }
 
   /** 主场全灭：残血敌人传送到水晶区边缘 */
@@ -1754,7 +2020,7 @@ export class GameState {
         // 冲刺已拉近并钳制在碰撞圈外
         this.applyAllySeparation(unit, def, 0.35, dt)
       } else {
-        this.moveToEngage(unit, target, def, dt, false)
+        this.moveToEngage(unit, target, def, dt, target.uid === 'crystal')
       }
     } else {
       // 已在射程内：轻量侧移散开，避免贴脸叠罗汉抖动
@@ -1991,6 +2257,9 @@ export class GameState {
 
   private findSwingTarget(uid: string): UnitInstance | null {
     if (uid === 'crystal') return this.crystal.hp > 0 ? this.crystal : null
+    if (uid === 'enemy_crystal') {
+      return this.enemyCrystal && this.enemyCrystal.hp > 0 ? this.enemyCrystal : null
+    }
     return (
       this.playerUnits.find((u) => u.uid === uid && u.hp > 0) ??
       this.enemyUnits.find((u) => u.uid === uid && u.hp > 0) ??
@@ -2347,8 +2616,12 @@ export class GameState {
   ) {
     let dmg = rawAtk
     let willBlock = false
-    const isCrystal = target.uid === 'crystal'
-    const targetColor = isCrystal ? CRYSTAL_DEF.color : getUnitDef(target.defId).color
+    const isCrystal = target.uid === 'crystal' || target.uid === 'enemy_crystal'
+    const targetColor = isCrystal
+      ? target.uid === 'enemy_crystal'
+        ? 0xf97316
+        : CRYSTAL_DEF.color
+      : getUnitDef(target.defId).color
     if (!isCrystal && getUnitDef(target.defId).id === 'shield' && target.hp > 0) {
       dmg = Math.max(1, Math.floor(dmg * 0.7))
       willBlock = true
@@ -2389,8 +2662,10 @@ export class GameState {
       const target =
         shot.targetUid === 'crystal'
           ? this.crystal
-          : this.playerUnits.find((u) => u.uid === shot.targetUid) ??
-            this.enemyUnits.find((u) => u.uid === shot.targetUid)
+          : shot.targetUid === 'enemy_crystal'
+            ? this.enemyCrystal
+            : this.playerUnits.find((u) => u.uid === shot.targetUid) ??
+              this.enemyUnits.find((u) => u.uid === shot.targetUid)
 
       if (!target || target.hp <= 0) continue
 
@@ -2422,7 +2697,11 @@ export class GameState {
     opts?: { attacker?: UnitInstance; melee?: boolean; skipThorns?: boolean },
   ) {
     const targetColor =
-      target.uid === 'crystal' ? CRYSTAL_DEF.color : getUnitDef(target.defId).color
+      target.uid === 'crystal'
+        ? CRYSTAL_DEF.color
+        : target.uid === 'enemy_crystal'
+          ? 0xf97316
+          : getUnitDef(target.defId).color
 
     // 护盾吸收
     if (target.shieldHp != null && target.shieldHp > 0 && damage > 0) {
@@ -2440,30 +2719,33 @@ export class GameState {
       if (damage <= 0) return
     }
 
-    // 英雄被动闪避
+    // 英雄被动闪避（E 未学则 0）
     if (
       this.playMode === 'hero' &&
       target.uid === this.heroUid &&
-      damage > 0 &&
-      Math.random() < HERO_SKILLS.dodgeChance
+      damage > 0
     ) {
-    events.push({
-      type: 'block',
-      x: target.x,
-      y: target.y,
-      team: target.team,
-      color: HERO_SKILLS.colorSoft,
-    })
-    events.push({
-      type: 'skill',
-      skillId: 'hero_dodge',
-      x: target.x,
-      y: target.y,
-      team: target.team,
-      color: HERO_SKILLS.color,
-    })
-    return
-  }
+      const eLv = this.heroSkillLevel('e')
+      const dodge = eLv > 0 ? HERO_SKILLS.e.dodgeChance[eLv - 1] : 0
+      if (dodge > 0 && Math.random() < dodge) {
+        events.push({
+          type: 'block',
+          x: target.x,
+          y: target.y,
+          team: target.team,
+          color: HERO_SKILLS.colorSoft,
+        })
+        events.push({
+          type: 'skill',
+          skillId: 'hero_dodge',
+          x: target.x,
+          y: target.y,
+          team: target.team,
+          color: HERO_SKILLS.color,
+        })
+        return
+      }
+    }
 
     if (willBlock) {
       events.push({
@@ -2818,13 +3100,55 @@ export class GameState {
     }
 
     assign(this.playerUnits, this.enemyUnits)
-    assign(this.enemyUnits, this.playerUnits)
+    if (this.playMode === 'hero') {
+      // 敌军：有活的玩家就打玩家；否则扑我方水晶
+      const livingPlayers = this.playerUnits.filter((p) => p.hp > 0)
+      if (livingPlayers.length > 0) {
+        assign(this.enemyUnits, livingPlayers)
+      } else if (this.crystal.hp > 0) {
+        for (const e of this.enemyUnits) {
+          if (e.hp <= 0) continue
+          this.combatTargetByUid.set(e.uid, this.crystal.uid)
+        }
+      }
+    } else {
+      assign(this.enemyUnits, this.playerUnits)
+    }
   }
 
   private nearestEnemy(unit: UnitInstance): UnitInstance | null {
-    const foes = unit.team === 'player' ? this.enemyUnits : this.playerUnits
+    if (unit.team === 'enemy' && this.playMode === 'hero') {
+      const assignedId = this.combatTargetByUid.get(unit.uid)
+      if (assignedId === 'crystal' && this.crystal.hp > 0) return this.crystal
+      if (assignedId) {
+        const assigned = this.playerUnits.find((f) => f.uid === assignedId && f.hp > 0)
+        if (assigned) return assigned
+      }
+      let best: UnitInstance | null = null
+      let bestD = Infinity
+      for (const f of this.playerUnits) {
+        if (f.hp <= 0) continue
+        const d = distance(unit, f)
+        if (d < bestD) {
+          bestD = d
+          best = f
+        }
+      }
+      if (best) return best
+      return this.crystal.hp > 0 ? this.crystal : null
+    }
+
+    const foes =
+      unit.team === 'player'
+        ? this.playMode === 'hero' && this.enemyCrystal && this.enemyCrystal.hp > 0
+          ? [...this.enemyUnits, this.enemyCrystal]
+          : this.enemyUnits
+        : this.playerUnits
     const assignedId = this.combatTargetByUid.get(unit.uid)
     if (assignedId) {
+      if (assignedId === 'enemy_crystal' && this.enemyCrystal && this.enemyCrystal.hp > 0) {
+        return this.enemyCrystal
+      }
       const assigned = foes.find((f) => f.uid === assignedId && f.hp > 0)
       if (assigned) return assigned
     }
@@ -2958,6 +3282,10 @@ export class GameState {
     if (this.phase === 'baseDefense' && this.crystal.hp > 0) {
       others.push(this.crystal)
     }
+    if (this.playMode === 'hero') {
+      if (this.crystal.hp > 0) others.push(this.crystal)
+      if (this.enemyCrystal && this.enemyCrystal.hp > 0) others.push(this.enemyCrystal)
+    }
     pushSelfOutOfOthers(unit, others)
   }
 
@@ -2994,7 +3322,7 @@ export class GameState {
 
     if (this.wave >= MAX_WAVE) {
       this.phase = 'victory'
-      this.message = `通关！英雄屹立不倒`
+      this.message = `通关！清完全部波次`
       return
     }
 
@@ -3169,9 +3497,13 @@ export class GameState {
     this.heroCdQ = 0
     this.heroCdW = 0
     this.heroCdR = 0
+    this.heroSkillLv = { q: 0, w: 0, e: 0, r: 0 }
     this.heroAimingR = false
+    this.heroAttackPending = false
     this.heroCage = null
     this.heroDash = null
+    this.heroReviveLeft = null
+    this.enemyCrystal = null
     this.heroHpHistory = []
     this.heroHpSampleAcc = 0
     this.heroIntermissionLeft = null

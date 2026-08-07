@@ -186,9 +186,11 @@ export function buildBoard(
     boardGroup.add(m)
   }
 
-  // 中线常驻分隔线：Basic 材质避免光照闪烁，略抬高避免与地板 Z-fighting
+  // 中线常驻分隔线：与地图最短边平行（横向图沿 Z，竖向图沿 X）
+  const midAlongZ = floorW >= floorD
+  const midLen = (midAlongZ ? floorD : floorW) + 0.15
   const midGlow = new THREE.Mesh(
-    new THREE.PlaneGeometry(cols * cellSize + 0.4, 0.22),
+    new THREE.PlaneGeometry(midAlongZ ? 0.22 : midLen, midAlongZ ? midLen : 0.22),
     new THREE.MeshBasicMaterial({
       color: 0xd97706,
       transparent: true,
@@ -313,7 +315,9 @@ export function buildBoard(
   })
   stampBaseOpacity(dividerMat, 1)
   const divider = new THREE.Mesh(
-    new THREE.BoxGeometry(cols * cellSize + 0.6, 0.04, 0.12),
+    midAlongZ
+      ? new THREE.BoxGeometry(0.12, 0.04, midLen + 0.2)
+      : new THREE.BoxGeometry(midLen + 0.2, 0.04, 0.12),
     dividerMat,
   )
   divider.position.set(0, 0.08, 0)

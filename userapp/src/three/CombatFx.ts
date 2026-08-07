@@ -664,6 +664,86 @@ export class CombatFx {
     }
   }
 
+  /** A+左键点地：攻击索敌落点（暖色，区别于青色移动标记） */
+  spawnAttackMoveMarker(x: number, z: number, color = 0xf97316) {
+    const soft = 0xfdba74
+    const core = new THREE.Mesh(
+      new THREE.RingGeometry(0.1, 0.26, 28),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    core.rotation.x = -Math.PI / 2
+    core.position.set(x, 0.07, z)
+    this.scene.add(core)
+    this.pulses.push({ mesh: core, life: 0.38, maxLife: 0.38, startScale: 0.5, endScale: 1.45 })
+
+    const wave = new THREE.Mesh(
+      new THREE.RingGeometry(0.22, 0.36, 36),
+      new THREE.MeshBasicMaterial({
+        color: soft,
+        transparent: true,
+        opacity: 0.8,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    wave.rotation.x = -Math.PI / 2
+    wave.position.set(x, 0.08, z)
+    this.scene.add(wave)
+    this.pulses.push({ mesh: wave, life: 0.48, maxLife: 0.48, startScale: 0.4, endScale: 2.5 })
+
+    // 菱形环：强调「攻击」而非移动十字
+    const diamond = new THREE.Mesh(
+      new THREE.RingGeometry(0.14, 0.22, 4),
+      new THREE.MeshBasicMaterial({
+        color: 0xffedd5,
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    diamond.rotation.x = -Math.PI / 2
+    diamond.rotation.z = Math.PI / 4
+    diamond.position.set(x, 0.09, z)
+    this.scene.add(diamond)
+    this.pulses.push({
+      mesh: diamond,
+      life: 0.32,
+      maxLife: 0.32,
+      startScale: 0.45,
+      endScale: 1.7,
+    })
+
+    // X 形短闪（相对移动标记的 +）
+    for (const rot of [Math.PI / 4, -Math.PI / 4]) {
+      const bar = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.58, 0.055),
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.92,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      bar.rotation.x = -Math.PI / 2
+      bar.rotation.z = rot
+      bar.position.set(x, 0.1, z)
+      this.scene.add(bar)
+      this.flashes.push({ mesh: bar, life: 0.3, maxLife: 0.3 })
+    }
+  }
+
   /** 英雄 Q：回溯跃迁 — 起点时碎裂 + 位移中残影拖尾 + 落地冲击（对齐翻滚时长） */
   spawnHeroQTrail(fromX: number, fromZ: number, toX: number, toZ: number, color: number) {
     const dx = toX - fromX

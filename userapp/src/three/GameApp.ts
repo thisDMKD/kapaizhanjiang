@@ -5,6 +5,7 @@ import { GameState, cellToWorld, getActiveBoard, type CombatEvent, type Phase, t
 import {
   BOARD,
   HERO_BOARD,
+  HERO_ARENA,
   HERO_CARDS,
   HERO_SKILLS,
   getUnitDef,
@@ -116,7 +117,7 @@ export class GameApp {
   private heroAimRing: THREE.Group | null = null
   private heroLockOn: HeroLockOnHandle | null = null
   private heroFollow = false
-  private heroCamOffset = new THREE.Vector3(0, 9.5, 11)
+  private heroCamOffset = new THREE.Vector3(0, 10.5, 13)
   private dragUid: string | null = null
   private dragMoved = false
   /** 编队卡拖到棋盘部署 */
@@ -149,8 +150,10 @@ export class GameApp {
   /** 启动资源未就绪时不显示首页 */
   private homeUnlocked = false
   private crystalRoot: THREE.Group | null = null
+  private enemyCrystalRoot: THREE.Group | null = null
   private crystalZoneGroup: THREE.Group | null = null
   private crystalHpFill: HTMLDivElement | null = null
+  private enemyCrystalHpFill: HTMLDivElement | null = null
   private deployCameraActive = false
   private crystalCameraActive = false
   /** 镜头平滑过渡（弧线路径 + 朝向插值） */
@@ -356,6 +359,14 @@ export class GameApp {
         else if (skill === 'r') this.tryHeroRKey()
       })
     })
+    this.el.heroSkillBar.querySelectorAll<HTMLButtonElement>('.hero-skill-up[data-upgrade]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        const skill = btn.dataset.upgrade as 'q' | 'w' | 'e' | 'r' | undefined
+        if (!skill) return
+        this.tryUpgradeHeroSkill(skill)
+      })
+    })
     this.el.btnHowToPlay.addEventListener('click', () => this.openHowToPlay())
     this.el.btnHowtoClose.addEventListener('click', () => this.closeHowToPlay())
     this.el.btnHowtoOk.addEventListener('click', () => this.closeHowToPlay())
@@ -490,8 +501,12 @@ export class GameApp {
 
   private ensureBoardForMode(mode: PlayMode | null) {
     const layout = mode === 'hero' ? HERO_BOARD : BOARD
-    if (this.boardLayout === layout && this.boardGroup) return
+    if (this.boardLayout === layout && this.boardGroup) {
+      if (mode === 'hero') this.syncPlacementGridVisibility()
+      return
+    }
     this.mountBoard(layout, this.arenaDecor?.flowPillars ?? [])
+    if (mode === 'hero') this.syncPlacementGridVisibility()
   }
 
   private mountBoard(layout: BoardLayout, pillars: THREE.Mesh[]) {
@@ -568,7 +583,8 @@ export class GameApp {
     this.controls.enabled = false
     this.syncOrbitMouseButtons()
     sound.play('fight')
-    this.onCombatStarted()
+    // 英雄无建造阶段：跳过放置格淡出与开局 3-2-1
+    this.onCombatStarted({ holdGameplay: false })
     this.refreshUi()
     this.syncUnits(0)
     this.showToast(this.state.message)
@@ -576,6 +592,7 @@ export class GameApp {
 
   private clearHeroFx() {
     this.state.cancelHeroRAim()
+    this.state.cancelHeroAttackPending()
     if (this.heroCageHandle) {
       this.scene.remove(this.heroCageHandle.root)
       this.heroCageHandle.dispose()
@@ -583,6 +600,20 @@ export class GameApp {
     }
     if (this.heroAimRing) this.heroAimRing.visible = false
     this.hideHeroLockOn()
+    this.syncHeroAttackPendingUi()
+  }
+
+  private syncHeroAttackPendingUi() {
+    const pending =
+      this.state.playMode === 'hero' &&
+      this.state.phase === 'combat' &&
+      this.state.heroAttackPending
+    this.renderer.domElement.classList.toggle('hero-a-pending', pending)
+    document.body.classList.toggle('hero-a-pending', pending)
+    // 待命时禁用左键转镜头，避免点选变成拖视角
+    if (this.state.playMode === 'hero' && this.state.phase === 'combat') {
+      this.controls.enableRotate = !pending && !this.state.heroAimingR
+    }
   }
 
   private hideHeroLockOn() {
@@ -603,7 +634,12 @@ export class GameApp {
       this.hideHeroLockOn()
       return
     }
-    const foe = this.state.enemyUnits.find((e) => e.uid === uid && e.hp > 0)
+    const foe =
+      uid === 'enemy_crystal'
+        ? this.state.enemyCrystal && this.state.enemyCrystal.hp > 0
+          ? this.state.enemyCrystal
+          : null
+        : this.state.enemyUnits.find((e) => e.uid === uid && e.hp > 0) ?? null
     if (!foe) {
       this.hideHeroLockOn()
       return
@@ -613,7 +649,7 @@ export class GameApp {
     try {
       radius = unitCollisionRadius(getUnitDef(foe.defId)) + 0.2
     } catch {
-      /* ignore */
+      radius = foe.uid === 'enemy_crystal' ? 1.35 : 0.55
     }
     handle.setTarget(foe.x, foe.y, radius)
     handle.update(time, dt)
@@ -682,6 +718,15 @@ export class GameApp {
         best = e.uid
       }
     }
+    const ec = this.state.enemyCrystal
+    if (ec && ec.hp > 0) {
+      const d = Math.hypot(ec.x - x, ec.y - y)
+      // 水晶体型更大，略放宽点选
+      if (d < Math.max(bestD, 1.6)) {
+        bestD = d
+        best = ec.uid
+      }
+    }
     return best
   }
 
@@ -705,6 +750,8 @@ export class GameApp {
       this.handleCombatEvents(events)
       sound.play('drop')
       this.refreshHeroSkillBar()
+    } else if (this.state.message) {
+      this.showToast(this.state.message)
     }
   }
 
@@ -716,6 +763,8 @@ export class GameApp {
       this.handleCombatEvents(events)
       sound.play('drop')
       this.refreshHeroSkillBar()
+    } else if (this.state.message) {
+      this.showToast(this.state.message)
     }
   }
 
@@ -726,13 +775,30 @@ export class GameApp {
       this.state.cancelHeroRAim()
     } else {
       this.state.beginHeroRAim()
+      if (!this.state.heroAimingR && this.state.message) {
+        this.showToast(this.state.message)
+      }
     }
     this.syncHeroAimRing()
+    this.refreshHeroSkillBar()
+    this.syncHeroAttackPendingUi()
+  }
+
+  private tryUpgradeHeroSkill(skill: 'q' | 'w' | 'e' | 'r') {
+    if (this.state.playMode !== 'hero') return
+    const ok = this.state.upgradeHeroSkill(skill)
+    this.showToast(this.state.message)
+    if (ok) {
+      sound.play('drop')
+      this.refreshUi()
+    }
     this.refreshHeroSkillBar()
   }
 
   private refreshHeroSkillBar() {
-    const show = this.state.playMode === 'hero' && this.state.phase === 'combat'
+    const show =
+      this.state.playMode === 'hero' &&
+      (this.state.phase === 'combat' || this.state.phase === 'victory')
     this.el.heroSkillBar.classList.toggle('hidden', !show)
     this.el.heroSkillBar.setAttribute('aria-hidden', show ? 'false' : 'true')
     if (!show) return
@@ -741,30 +807,99 @@ export class GameApp {
       const el = this.el.heroSkillBar.querySelector<HTMLElement>(`[data-cd="${key}"]`)
       const btn = this.el.heroSkillBar.querySelector<HTMLElement>(`.hero-skill[data-skill="${key}"]`)
       if (!el || !btn) return
+      const lv = this.state.heroSkillLevel(key)
+      btn.classList.toggle('is-unlearned', lv <= 0)
       if (cd > 0.05) {
         el.textContent = String(Math.ceil(cd))
         btn.classList.remove('is-ready')
       } else {
         el.textContent = ''
-        btn.classList.add('is-ready')
+        if (lv > 0) btn.classList.add('is-ready')
+        else btn.classList.remove('is-ready')
       }
     }
     setCd('q', this.state.heroCdQ)
     setCd('w', this.state.heroCdW)
     setCd('r', this.state.heroCdR)
+
+    const skills = ['q', 'w', 'e', 'r'] as const
+    for (const skill of skills) {
+      const lv = this.state.heroSkillLevel(skill)
+      const lvEl = this.el.heroSkillBar.querySelector<HTMLElement>(`[data-lv="${skill}"]`)
+      if (lvEl) lvEl.textContent = `Lv${lv}`
+
+      const upBtn = this.el.heroSkillBar.querySelector<HTMLButtonElement>(
+        `.hero-skill-up[data-upgrade="${skill}"]`,
+      )
+      if (upBtn) {
+        const cost = this.state.heroUpgradeCost(skill)
+        const rLocked = skill === 'r' && this.state.wave < HERO_SKILLS.rUnlockWave
+        const maxed = cost == null
+        upBtn.classList.toggle('is-max', maxed)
+        upBtn.classList.toggle('is-locked', rLocked)
+        const canShow = !maxed && !rLocked
+        upBtn.disabled = !canShow
+        upBtn.classList.toggle('is-poor', canShow && this.state.gold < (cost ?? Infinity))
+        if (canShow) {
+          upBtn.title = `升级 ${HERO_SKILLS[skill].label}（${cost} 金）`
+          upBtn.textContent = '+'
+        } else if (rLocked) {
+          upBtn.title = `第 ${HERO_SKILLS.rUnlockWave} 波后可学大招`
+        } else {
+          upBtn.title = '已满级'
+        }
+      }
+    }
+
+    const eLv = this.state.heroSkillLevel('e')
+    const eBtn = this.el.heroSkillBar.querySelector<HTMLElement>('.hero-skill[data-skill="e"]')
+    const ePassive = this.el.heroSkillBar.querySelector<HTMLElement>('[data-passive="e"]')
+    eBtn?.classList.toggle('is-unlearned', eLv <= 0)
+    if (ePassive) {
+      ePassive.textContent =
+        eLv > 0 ? `${Math.round(HERO_SKILLS.e.dodgeChance[eLv - 1] * 100)}%` : '—'
+    }
+
     const rBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="r"]')
     rBtn?.classList.toggle('is-aiming', this.state.heroAimingR)
   }
 
   private createCrystalView() {
+    this.crystalRoot = this.buildCrystalMesh({
+      name: CRYSTAL_DEF.name,
+      color: CRYSTAL_DEF.color,
+      x: CRYSTAL_ZONE.originX,
+      z: CRYSTAL_ZONE.originZ,
+      onHpFill: (el) => {
+        this.crystalHpFill = el
+      },
+    })
+    this.enemyCrystalRoot = this.buildCrystalMesh({
+      name: '敌方水晶',
+      color: 0xf97316,
+      x: HERO_ARENA.enemyCrystal.x,
+      z: HERO_ARENA.enemyCrystal.z,
+      onHpFill: (el) => {
+        this.enemyCrystalHpFill = el
+      },
+    })
+  }
+
+  private buildCrystalMesh(opts: {
+    name: string
+    color: number
+    x: number
+    z: number
+    onHpFill: (el: HTMLDivElement) => void
+  }): THREE.Group {
     const root = new THREE.Group()
-    root.position.set(CRYSTAL_ZONE.originX, 0, CRYSTAL_ZONE.originZ)
+    root.position.set(opts.x, 0, opts.z)
 
     const mat = new THREE.MeshStandardMaterial({
-      color: CRYSTAL_DEF.color,
+      color: opts.color,
       metalness: 0.55,
       roughness: 0.25,
-      emissive: CRYSTAL_DEF.color,
+      emissive: opts.color,
       emissiveIntensity: 0.45,
       transparent: true,
       opacity: 0.92,
@@ -777,7 +912,7 @@ export class GameApp {
     const aura = new THREE.Mesh(
       new THREE.SphereGeometry(1.05, 16, 12),
       new THREE.MeshBasicMaterial({
-        color: CRYSTAL_DEF.color,
+        color: opts.color,
         transparent: true,
         opacity: 0.18,
         depthWrite: false,
@@ -789,33 +924,61 @@ export class GameApp {
     const wrap = document.createElement('div')
     wrap.className = 'unit-label'
     wrap.innerHTML = `
-      <div class="unit-name">${CRYSTAL_DEF.name}</div>
+      <div class="unit-name">${opts.name}</div>
       <div class="hp-bar crystal-hp"><div class="hp-fill"></div></div>
     `
-    this.crystalHpFill = wrap.querySelector('.hp-fill') as HTMLDivElement
+    opts.onHpFill(wrap.querySelector('.hp-fill') as HTMLDivElement)
     const label = new CSS2DObject(wrap)
     label.position.set(0, 2.4, 0)
     root.add(label)
 
     this.scene.add(root)
     root.visible = false
-    this.crystalRoot = root
+    return root
   }
 
   private syncCrystalView(time: number) {
-    if (!this.crystalRoot || !this.crystalHpFill) return
     const c = this.state.crystal
     const defending = this.state.phase === 'baseDefense'
-    // 棋盘视角不显示水晶；仅进入水晶防守阶段时露出
-    const show = defending && c.hp > 0
-    this.crystalRoot.visible = show
-    if (this.crystalZoneGroup) this.crystalZoneGroup.visible = show
-    const core = this.crystalRoot.children[0]
-    if (core) core.rotation.y = time * (defending ? 1.2 : 0.35)
-    const ratio = Math.max(0, c.hp / c.maxHp)
-    this.crystalHpFill.style.width = `${ratio * 100}%`
-    this.crystalHpFill.style.background =
-      ratio > 0.35 ? '#22d3ee' : ratio > 0.15 ? '#fbbf24' : '#ef4444'
+    const heroCombat =
+      this.state.playMode === 'hero' &&
+      (this.state.phase === 'combat' || this.state.phase === 'victory' || this.state.phase === 'defeat')
+
+    // 军团水晶防守区 / 英雄双水晶
+    if (this.crystalRoot && this.crystalHpFill) {
+      const showPlayer = (defending || heroCombat) && c.hp > 0
+      this.crystalRoot.visible = showPlayer
+      if (heroCombat) {
+        this.crystalRoot.position.set(HERO_ARENA.playerCrystal.x, 0, HERO_ARENA.playerCrystal.z)
+      } else {
+        this.crystalRoot.position.set(CRYSTAL_ZONE.originX, 0, CRYSTAL_ZONE.originZ)
+      }
+      const core = this.crystalRoot.children[0]
+      if (core) core.rotation.y = time * (showPlayer ? 1.2 : 0.35)
+      const ratio = Math.max(0, c.hp / c.maxHp)
+      this.crystalHpFill.style.width = `${ratio * 100}%`
+      this.crystalHpFill.style.background =
+        ratio > 0.35 ? '#22d3ee' : ratio > 0.15 ? '#fbbf24' : '#ef4444'
+    }
+
+    if (this.crystalZoneGroup) {
+      this.crystalZoneGroup.visible = defending && c.hp > 0 && this.state.playMode !== 'hero'
+    }
+
+    if (this.enemyCrystalRoot && this.enemyCrystalHpFill) {
+      const ec = this.state.enemyCrystal
+      const showEnemy = heroCombat && !!ec && ec.hp > 0
+      this.enemyCrystalRoot.visible = showEnemy
+      if (ec) {
+        this.enemyCrystalRoot.position.set(ec.x, 0, ec.y)
+        const core = this.enemyCrystalRoot.children[0]
+        if (core) core.rotation.y = time * 1.1
+        const ratio = Math.max(0, ec.hp / ec.maxHp)
+        this.enemyCrystalHpFill.style.width = `${ratio * 100}%`
+        this.enemyCrystalHpFill.style.background =
+          ratio > 0.35 ? '#fb923c' : ratio > 0.15 ? '#fbbf24' : '#ef4444'
+      }
+    }
   }
 
   /** 军团/英雄模式禁用右键拖拽摄像机；枪手模式保留右键平移 */
@@ -1436,6 +1599,12 @@ export class GameApp {
         this.state.cancelHeroRAim()
         this.syncHeroAimRing()
         this.refreshHeroSkillBar()
+        this.syncHeroAttackPendingUi()
+        return
+      }
+      if (this.state.playMode === 'hero' && this.state.heroAttackPending) {
+        this.state.cancelHeroAttackPending()
+        this.syncHeroAttackPendingUi()
         return
       }
       this.closeShop()
@@ -1459,11 +1628,26 @@ export class GameApp {
         this.state.heroCancelAll()
         this.syncHeroAimRing()
         this.refreshHeroSkillBar()
+        this.syncHeroAttackPendingUi()
+        this.hideHeroLockOn()
+        return
+      }
+      if (e.code === 'KeyA') {
+        e.preventDefault()
+        if (this.isCombatIntroHolding()) return
+        if (this.state.heroAttackPending) {
+          this.state.cancelHeroAttackPending()
+        } else {
+          this.state.beginHeroAttackPending()
+        }
+        this.syncHeroAimRing()
+        this.syncHeroAttackPendingUi()
         return
       }
       if (e.code === 'KeyQ') {
         e.preventDefault()
         this.tryHeroQ()
+        this.syncHeroAttackPendingUi()
         return
       }
       if (e.code === 'KeyW') {
@@ -1474,6 +1658,7 @@ export class GameApp {
       if (e.code === 'KeyR') {
         e.preventDefault()
         this.tryHeroRKey()
+        this.syncHeroAttackPendingUi()
         return
       }
     }
@@ -2038,15 +2223,20 @@ export class GameApp {
       const enemyUid = this.pickEnemyNear(gp.x, gp.y)
       if (enemyUid) {
         this.state.heroCommandAttack(enemyUid)
-        const foe = this.state.enemyUnits.find((e) => e.uid === enemyUid)
+        const foe =
+          enemyUid === 'enemy_crystal'
+            ? this.state.enemyCrystal
+            : this.state.enemyUnits.find((e) => e.uid === enemyUid)
         if (foe) this.fx.spawnLockOnPulse(foe.x, foe.y, HERO_SKILLS.color)
         sound.play('drop')
       } else {
+        // 右键移动会清除 A 键待命
         this.state.heroCommandMove(gp.x, gp.y)
         this.fx.spawnMoveMarker(gp.x, gp.y, 0x22d3ee)
         this.hideHeroLockOn()
         sound.play('drop')
       }
+      this.syncHeroAttackPendingUi()
       return
     }
     if (this.state.phase !== 'shop' || this.fusing) return
@@ -2235,23 +2425,62 @@ export class GameApp {
     if (
       this.state.playMode === 'hero' &&
       this.state.phase === 'combat' &&
-      this.state.heroAimingR &&
       !this.isCombatIntroHolding()
     ) {
-      const gp = this.groundPointFromPointer()
-      if (gp) {
-        const events = this.state.confirmHeroR(gp.x, gp.y)
-        if (events.length) {
-          this.handleCombatEvents(events)
-          this.syncHeroCageVisual()
-          this.syncHeroAimRing()
-          sound.play('drop')
-          this.refreshHeroSkillBar()
+      // A 键待命：左键点敌人锁定；点地则索敌最近目标
+      if (this.state.heroAttackPending) {
+        const gp = this.groundPointFromPointer()
+        if (gp) {
+          const enemyUid = this.pickEnemyNear(gp.x, gp.y)
+          if (enemyUid) {
+            this.state.heroCommandAttack(enemyUid)
+            const foe =
+              enemyUid === 'enemy_crystal'
+                ? this.state.enemyCrystal
+                : this.state.enemyUnits.find((e) => e.uid === enemyUid)
+            if (foe) this.fx.spawnLockOnPulse(foe.x, foe.y, HERO_SKILLS.color)
+            sound.play('drop')
+          } else {
+            // 点地：暖色攻击落点（区别于右键青色移动标记）
+            this.fx.spawnAttackMoveMarker(gp.x, gp.y)
+            if (this.state.heroCommandAttackNear(gp.x, gp.y, HERO_SKILLS.attackAcquireRange)) {
+              const uid = this.state.heroAttackUid
+              const foe =
+                uid === 'enemy_crystal'
+                  ? this.state.enemyCrystal
+                  : uid
+                    ? this.state.enemyUnits.find((e) => e.uid === uid)
+                    : null
+              if (foe) this.fx.spawnLockOnPulse(foe.x, foe.y, HERO_SKILLS.color)
+              sound.play('drop')
+            } else {
+              this.state.cancelHeroAttackPending()
+              this.showToast('附近没有可攻击的敌人')
+            }
+          }
         } else {
-          this.syncHeroAimRing()
+          this.state.cancelHeroAttackPending()
         }
+        this.syncHeroAttackPendingUi()
+        return
       }
-      return
+
+      if (this.state.heroAimingR) {
+        const gp = this.groundPointFromPointer()
+        if (gp) {
+          const events = this.state.confirmHeroR(gp.x, gp.y)
+          if (events.length) {
+            this.handleCombatEvents(events)
+            this.syncHeroCageVisual()
+            this.syncHeroAimRing()
+            sound.play('drop')
+            this.refreshHeroSkillBar()
+          } else {
+            this.syncHeroAimRing()
+          }
+        }
+        return
+      }
     }
 
     if (this.state.phase !== 'shop') return
@@ -2349,19 +2578,27 @@ export class GameApp {
     this.el.mode.textContent = modeLabel
     if (this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null) {
       this.el.phase.textContent = '下一波'
+    } else if (this.state.playMode === 'hero' && this.state.heroReviveLeft != null) {
+      this.el.phase.textContent = '复活中'
     } else {
       this.el.phase.textContent = phaseMap[this.state.phase] ?? this.state.phase
     }
 
+    const reviveCd =
+      this.state.heroReviveLeft != null ? Math.max(1, Math.ceil(this.state.heroReviveLeft)) : null
     const cd =
       this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null
         ? Math.max(1, Math.ceil(this.state.heroIntermissionLeft))
-        : this.state.prepCountdownDisplay
+        : reviveCd != null
+          ? reviveCd
+          : this.state.prepCountdownDisplay
     if (
       (this.state.phase === 'shop' && cd != null) ||
-      (this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null)
+      (this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null) ||
+      (this.state.playMode === 'hero' && reviveCd != null)
     ) {
-      this.el.countdown.textContent = `${cd}s`
+      this.el.countdown.textContent =
+        reviveCd != null ? `复活 ${cd}s` : `${cd}s`
       this.el.countdown.classList.remove('hidden')
     } else {
       this.el.countdown.textContent = ''
@@ -2370,7 +2607,14 @@ export class GameApp {
 
     const hp = Math.ceil(c.hp)
     const ratio = c.maxHp > 0 ? Math.max(0, Math.min(1, c.hp / c.maxHp)) : 0
-    this.el.crystal.textContent = `${hp}/${c.maxHp}`
+    if (this.state.playMode === 'hero') {
+      const ec = this.state.enemyCrystal
+      const eHp = ec ? Math.ceil(Math.max(0, ec.hp)) : 0
+      const eMax = ec?.maxHp ?? HERO_ARENA.enemyCrystalHp
+      this.el.crystal.textContent = `我 ${hp} · 敌 ${eHp}/${eMax}`
+    } else {
+      this.el.crystal.textContent = `${hp}/${c.maxHp}`
+    }
     this.el.crystalFill.style.width = `${ratio * 100}%`
     this.el.crystalFill.classList.toggle('is-warn', ratio <= 0.35 && ratio > 0.15)
     this.el.crystalFill.classList.toggle('is-danger', ratio <= 0.15)
@@ -2423,16 +2667,23 @@ export class GameApp {
     this.el.endScreen.setAttribute('aria-hidden', 'false')
   }
 
-  /** 开战成功：倒计时 + 放置格淡出；holdGameplay=false 时不暂停操作（英雄后续波） */
+  /** 开战成功：倒计时 + 放置格淡出；holdGameplay=false 时不暂停操作（英雄开局/后续波） */
   private onCombatStarted(opts?: { holdGameplay?: boolean }) {
-    const hold = opts?.holdGameplay !== false
     this.syncPlacementGridVisibility()
 
+    // 英雄模式：立刻收起放置格，不做兵种建造淡出
+    if (this.state.playMode === 'hero' && this.placementLayer) {
+      this.placementFade = 0
+      this.placementFadeTarget = 0
+      applyPlacementLayerFade(this.placementLayer, 0)
+    }
+
+    const hold = opts?.holdGameplay !== false
     if (!hold) {
       this.combatIntroHold = false
       this.combatIntroLeft = 0
       this.hideCombatIntro()
-      if (this.placementLayer) {
+      if (this.placementLayer && this.state.playMode !== 'hero') {
         this.placementFade = 0
         this.placementFadeTarget = 0
         applyPlacementLayerFade(this.placementLayer, 0)
@@ -2511,10 +2762,12 @@ export class GameApp {
   private syncPlacementGridVisibility() {
     if (!this.placementLayer) return
     if (this.state.playMode === 'hero') {
-      // 英雄波间/战斗：放置格始终收起
-      this.placementFadeTarget =
-        this.state.phase === 'combat' || this.state.heroUid != null ? 0 : 1
-      if (this.state.phase === 'combat' && this.highlight) this.highlight.visible = false
+      // 英雄无建造：放置格始终隐藏，不做淡入淡出
+      this.placementFade = 0
+      this.placementFadeTarget = 0
+      applyPlacementLayerFade(this.placementLayer, 0)
+      if (this.highlight) this.highlight.visible = false
+      for (const o of this.edgeFlowOverlays) o.visible = false
       return
     }
     const fighting =
@@ -2528,6 +2781,14 @@ export class GameApp {
 
   private tickPlacementLayerFade(dt: number) {
     if (!this.placementLayer) return
+    if (this.state.playMode === 'hero') {
+      if (this.placementFade !== 0) {
+        this.placementFade = 0
+        this.placementFadeTarget = 0
+        applyPlacementLayerFade(this.placementLayer, 0)
+      }
+      return
+    }
     const prev = this.placementFade
     this.placementFade = THREE.MathUtils.damp(
       this.placementFade,
@@ -3203,6 +3464,9 @@ export class GameApp {
         if (ev.skillId === 'hero_q') {
           this.playHeroRollAnim()
         }
+        if (ev.skillId === 'hero_r') {
+          this.playHeroInteractAnim()
+        }
       }
     }
   }
@@ -3218,6 +3482,15 @@ export class GameApp {
       force: true,
       matchDuration: HERO_SKILLS.q.duration,
     })
+  }
+
+  /** 英雄 R：播 Interact（施放禁锢穹顶） */
+  private playHeroInteractAnim() {
+    const hero = this.state.heroUnit
+    if (!hero) return
+    const view = this.unitViews.get(hero.uid)
+    if (!view?.character) return
+    view.character.play('Interact', 0.08, { once: true, force: true })
   }
 
   /** 在攻击起点附近找到人模单位并播攻击动画 */
