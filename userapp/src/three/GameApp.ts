@@ -8,6 +8,10 @@ import {
   HERO_ARENA,
   HERO_CARDS,
   HERO_SKILLS,
+  HERO_BUFFS,
+  HERO_BUFF_IDS,
+  BM_SKILLS,
+  heroSkillLabel,
   getUnitDef,
   isTurretDef,
   starLabel,
@@ -17,6 +21,7 @@ import {
   CRYSTAL_DEF,
   MAX_LOADOUT,
   type BoardLayout,
+  type HeroBuffId,
   type StarLevel,
 } from '../data/gameData'
 import { TURRET_SKILL_BY_ID, TURRET_SKILL_DESC, TURRET_SKILL_LABEL } from '../data/turretSkills'
@@ -26,6 +31,7 @@ import { applyPlacementLayerFade, buildBoard } from './board'
 import { buildTechArena, type ArenaDecor } from './arenaDecor'
 import { buildCrystalZone } from './crystalZone'
 import { CombatFx } from './CombatFx'
+import { DamageFloatFx } from './damageFloat'
 import { ShopPreview } from './ShopPreview'
 import { applyModelThumb, prefetchModelThumbs } from './modelThumb'
 import {
@@ -45,7 +51,7 @@ import {
   type UnitView,
 } from './UnitView'
 import { FpsController } from './FpsController'
-import { createHeroAimRing, createHeroCageMesh, type HeroCageHandle } from './heroCage'
+import { createHeroAimRing, createHeroFanAim, createHeroCageMesh, type HeroCageHandle } from './heroCage'
 import { createHeroLockOnMarker, type HeroLockOnHandle } from './heroLockOn'
 import { unitCollisionRadius } from '../core/unitCollision'
 
@@ -110,12 +116,17 @@ export class GameApp {
   private pointer = new THREE.Vector2()
   private container: HTMLElement
   private fx: CombatFx
+  private dmgFloat: DamageFloatFx
   private shopPreview = new ShopPreview()
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
   private groundHit = new THREE.Vector3()
   private heroCageHandle: HeroCageHandle | null = null
   private heroAimRing: THREE.Group | null = null
+  private heroFanAim: THREE.Group | null = null
   private heroLockOn: HeroLockOnHandle | null = null
+  /** 商人火区地面特效 */
+  private heroFireZoneMeshes = new Map<number, THREE.Group>()
+  private heroWindZoneMesh: THREE.Group | null = null
   private heroFollow = false
   private heroCamOffset = new THREE.Vector3(0, 10.5, 13)
   private dragUid: string | null = null
@@ -145,6 +156,7 @@ export class GameApp {
   private selectedShopDefId: string | null = null
   private shopQty = 1
   private shopCategory: 'heroes' | 'turrets' = 'heroes'
+  private selectedHeroBuffId: HeroBuffId | null = 'atk'
   private fusing = false
   private combatPreviewOpen = false
   /** 启动资源未就绪时不显示首页 */
@@ -314,6 +326,7 @@ export class GameApp {
     })
 
     this.fx = new CombatFx(this.scene)
+    this.dmgFloat = new DamageFloatFx(this.scene)
     this.fps = new FpsController(this.camera, this.renderer.domElement, this.state)
     this.fps.bind()
     const pillarMeshes = this.setupLights()
@@ -324,6 +337,8 @@ export class GameApp {
     this.createHighlight()
     this.heroAimRing = createHeroAimRing()
     this.scene.add(this.heroAimRing)
+    this.heroFanAim = createHeroFanAim()
+    this.scene.add(this.heroFanAim)
 
     this.bindUi()
     this.shopPreview.bind(this.el.shopDetailCanvas)
@@ -446,6 +461,7 @@ export class GameApp {
     this.hideEndScreen()
     this.cancelCardDrag()
     this.fx.clear()
+    this.dmgFloat.clear()
     this.clearUnits()
     this.clearHeroFx()
     this.closeHeroPick()
@@ -473,6 +489,7 @@ export class GameApp {
     this.cancelCardDrag()
     if (this.fpsMode) this.leaveFps('phase')
     this.fx.clear()
+    this.dmgFloat.clear()
     this.clearUnits()
     this.clearHeroFx()
     this.selectedLoadoutId = null
@@ -592,6 +609,7 @@ export class GameApp {
 
   private clearHeroFx() {
     this.state.cancelHeroRAim()
+    this.state.cancelHeroWAim()
     this.state.cancelHeroAttackPending()
     if (this.heroCageHandle) {
       this.scene.remove(this.heroCageHandle.root)
@@ -599,8 +617,179 @@ export class GameApp {
       this.heroCageHandle = null
     }
     if (this.heroAimRing) this.heroAimRing.visible = false
+    if (this.heroFanAim) this.heroFanAim.visible = false
+    this.clearHeroZoneMeshes()
     this.hideHeroLockOn()
     this.syncHeroAttackPendingUi()
+  }
+
+  private clearHeroZoneMeshes() {
+    for (const mesh of this.heroFireZoneMeshes.values()) {
+      this.scene.remove(mesh)
+      mesh.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          o.geometry.dispose()
+          const m = o.material
+          if (Array.isArray(m)) m.forEach((x) => x.dispose())
+          else m.dispose()
+        }
+      })
+    }
+    this.heroFireZoneMeshes.clear()
+    if (this.heroWindZoneMesh) {
+      this.scene.remove(this.heroWindZoneMesh)
+      this.heroWindZoneMesh.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          o.geometry.dispose()
+          const m = o.material
+          if (Array.isArray(m)) m.forEach((x) => x.dispose())
+          else m.dispose()
+        }
+      })
+      this.heroWindZoneMesh = null
+    }
+  }
+
+  private makeFireZoneMesh(radius: number, kind: 'w' | 'spread'): THREE.Group {
+    const g = new THREE.Group()
+    g.name = 'heroFireZone'
+    const outer = kind === 'spread' ? 0xfb923c : 0xef4444
+    const inner = kind === 'spread' ? 0xfcd34d : 0xfbbf24
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(radius * 0.42, radius, 48),
+      new THREE.MeshBasicMaterial({
+        color: outer,
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    ring.rotation.x = -Math.PI / 2
+    ring.position.y = 0.07
+    ring.name = 'fireRing'
+    const disc = new THREE.Mesh(
+      new THREE.CircleGeometry(radius * 0.5, 36),
+      new THREE.MeshBasicMaterial({
+        color: inner,
+        transparent: true,
+        opacity: 0.4,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    disc.rotation.x = -Math.PI / 2
+    disc.position.y = 0.05
+    disc.name = 'fireDisc'
+    g.add(ring, disc)
+    return g
+  }
+
+  private makeWindZoneMesh(radius: number): THREE.Group {
+    const g = new THREE.Group()
+    g.name = 'heroWindZone'
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(radius * 0.72, radius, 56),
+      new THREE.MeshBasicMaterial({
+        color: 0xa5f3fc,
+        transparent: true,
+        opacity: 0.7,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    ring.rotation.x = -Math.PI / 2
+    ring.position.y = 0.08
+    ring.name = 'windRing'
+    const disc = new THREE.Mesh(
+      new THREE.CircleGeometry(radius * 0.7, 40),
+      new THREE.MeshBasicMaterial({
+        color: 0xe0f2fe,
+        transparent: true,
+        opacity: 0.18,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    disc.rotation.x = -Math.PI / 2
+    disc.position.y = 0.05
+    g.add(ring, disc)
+    return g
+  }
+
+  private syncHeroZoneVisuals(time: number) {
+    if (this.state.playMode !== 'hero') {
+      if (this.heroFireZoneMeshes.size || this.heroWindZoneMesh) this.clearHeroZoneMeshes()
+      return
+    }
+    const zones = this.state.heroFireZones
+    const alive = new Set(zones.map((z) => z.id))
+    for (const [id, mesh] of this.heroFireZoneMeshes) {
+      if (!alive.has(id)) {
+        this.scene.remove(mesh)
+        mesh.traverse((o) => {
+          if (o instanceof THREE.Mesh) {
+            o.geometry.dispose()
+            const m = o.material
+            if (Array.isArray(m)) m.forEach((x) => x.dispose())
+            else m.dispose()
+          }
+        })
+        this.heroFireZoneMeshes.delete(id)
+      }
+    }
+    for (const z of zones) {
+      let mesh = this.heroFireZoneMeshes.get(z.id)
+      if (!mesh) {
+        mesh = this.makeFireZoneMesh(z.radius, z.kind)
+        this.scene.add(mesh)
+        this.heroFireZoneMeshes.set(z.id, mesh)
+      }
+      mesh.position.set(z.x, 0, z.y)
+      const lifeFade = Math.min(1, z.left / 1.2)
+      mesh.traverse((o) => {
+        if (o instanceof THREE.Mesh && o.material && 'opacity' in o.material) {
+          const mat = o.material as THREE.MeshBasicMaterial
+          const base = o.name === 'fireDisc' ? 0.4 : 0.85
+          mat.opacity = base * (0.55 + 0.45 * lifeFade)
+        }
+      })
+    }
+
+    const wind = this.state.heroWindZone
+    if (!wind) {
+      if (this.heroWindZoneMesh) {
+        this.scene.remove(this.heroWindZoneMesh)
+        this.heroWindZoneMesh.traverse((o) => {
+          if (o instanceof THREE.Mesh) {
+            o.geometry.dispose()
+            const m = o.material
+            if (Array.isArray(m)) m.forEach((x) => x.dispose())
+            else m.dispose()
+          }
+        })
+        this.heroWindZoneMesh = null
+      }
+    } else {
+      if (!this.heroWindZoneMesh) {
+        this.heroWindZoneMesh = this.makeWindZoneMesh(wind.radius)
+        this.scene.add(this.heroWindZoneMesh)
+      }
+      this.heroWindZoneMesh.position.set(wind.x, 0, wind.y)
+      const ring = this.heroWindZoneMesh.getObjectByName('windRing')
+      if (ring) ring.rotation.z = time * 1.8
+      const fade = Math.min(1, wind.left / 0.8)
+      this.heroWindZoneMesh.traverse((o) => {
+        if (o instanceof THREE.Mesh && o.material && 'opacity' in o.material) {
+          const mat = o.material as THREE.MeshBasicMaterial
+          mat.opacity = (o.name === 'windRing' ? 0.7 : 0.18) * fade
+        }
+      })
+    }
   }
 
   private syncHeroAttackPendingUi() {
@@ -612,7 +801,8 @@ export class GameApp {
     document.body.classList.toggle('hero-a-pending', pending)
     // 待命时禁用左键转镜头，避免点选变成拖视角
     if (this.state.playMode === 'hero' && this.state.phase === 'combat') {
-      this.controls.enableRotate = !pending && !this.state.heroAimingR
+      this.controls.enableRotate =
+        !pending && !this.state.heroAimingR && !this.state.heroAimingW
     }
   }
 
@@ -683,13 +873,46 @@ export class GameApp {
   }
 
   private syncHeroAimRing() {
-    if (!this.heroAimRing) return
-    const aiming = this.state.heroAimingR && this.state.phase === 'combat'
-    this.heroAimRing.visible = aiming
+    const aiming =
+      this.state.phase === 'combat' && (this.state.heroAimingR || this.state.heroAimingW)
+    const bmFanAim = aiming && this.state.heroAimingR && this.state.isBusinessMan()
+    const circleAim = aiming && !bmFanAim
+
+    if (this.heroAimRing) this.heroAimRing.visible = !!circleAim
+    if (this.heroFanAim) this.heroFanAim.visible = !!bmFanAim
     if (!aiming) return
+
+    if (bmFanAim && this.heroFanAim) {
+      const hero = this.state.heroUnit
+      if (!hero || hero.hp <= 0) {
+        this.heroFanAim.visible = false
+        return
+      }
+      this.heroFanAim.position.set(hero.x, 0, hero.y)
+      let dx = 0
+      let dz = -1
+      if (this.raycaster.ray.intersectPlane(this.groundPlane, this.groundHit)) {
+        dx = this.groundHit.x - hero.x
+        dz = this.groundHit.z - hero.y
+      }
+      if (Math.hypot(dx, dz) < 0.05) {
+        dx = hero.faceDx ?? 0
+        dz = hero.faceDz ?? -1
+      }
+      this.heroFanAim.rotation.y = Math.atan2(dx, dz)
+      return
+    }
+
+    if (!this.heroAimRing || !circleAim) return
     if (this.raycaster.ray.intersectPlane(this.groundPlane, this.groundHit)) {
       this.heroAimRing.position.set(this.groundHit.x, 0, this.groundHit.z)
     }
+    // 商人 W 用火区半径缩放瞄准环
+    let scale = 1
+    if (this.state.heroAimingW && this.state.isBusinessMan()) {
+      scale = BM_SKILLS.w.zoneRadius / HERO_SKILLS.r.radius
+    }
+    this.heroAimRing.scale.setScalar(scale)
   }
 
   private updateHeroFollowCamera() {
@@ -758,6 +981,20 @@ export class GameApp {
   private tryHeroW() {
     if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
     if (this.isCombatIntroHolding()) return
+    if (this.state.isBusinessMan()) {
+      if (this.state.heroAimingW) {
+        this.state.cancelHeroWAim()
+      } else {
+        this.state.beginHeroWAim()
+        if (!this.state.heroAimingW && this.state.message) {
+          this.showToast(this.state.message)
+        }
+      }
+      this.syncHeroAimRing()
+      this.refreshHeroSkillBar()
+      this.syncHeroAttackPendingUi()
+      return
+    }
     const events = this.state.castHeroW()
     if (events.length) {
       this.handleCombatEvents(events)
@@ -771,6 +1008,10 @@ export class GameApp {
   private tryHeroRKey() {
     if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
     if (this.isCombatIntroHolding()) return
+    if (this.state.heroAimingW) {
+      this.state.cancelHeroWAim()
+      this.syncHeroAimRing()
+    }
     if (this.state.heroAimingR) {
       this.state.cancelHeroRAim()
     } else {
@@ -819,32 +1060,62 @@ export class GameApp {
       }
     }
     setCd('q', this.state.heroCdQ)
-    setCd('w', this.state.heroCdW)
+    if (this.state.isBusinessMan()) {
+      const wBtn = this.el.heroSkillBar.querySelector<HTMLElement>('.hero-skill[data-skill="w"]')
+      const wCd = this.el.heroSkillBar.querySelector<HTMLElement>(`[data-cd="w"]`)
+      const wLv = this.state.heroSkillLevel('w')
+      wBtn?.classList.toggle('is-unlearned', wLv <= 0)
+      if (wCd && wBtn) {
+        if (wLv <= 0) {
+          wCd.textContent = ''
+          wBtn.classList.remove('is-ready')
+        } else {
+          wCd.textContent = `${this.state.heroWCharges}/${BM_SKILLS.w.maxCharges}`
+          wBtn.classList.toggle('is-ready', this.state.heroWCharges > 0)
+        }
+      }
+    } else {
+      setCd('w', this.state.heroCdW)
+    }
     setCd('r', this.state.heroCdR)
 
+    const unlockWave = this.state.isBusinessMan() ? BM_SKILLS.rUnlockWave : HERO_SKILLS.rUnlockWave
     const skills = ['q', 'w', 'e', 'r'] as const
     for (const skill of skills) {
       const lv = this.state.heroSkillLevel(skill)
       const lvEl = this.el.heroSkillBar.querySelector<HTMLElement>(`[data-lv="${skill}"]`)
       if (lvEl) lvEl.textContent = `Lv${lv}`
 
+      const nameEl = this.el.heroSkillBar.querySelector<HTMLElement>(
+        `.hero-skill[data-skill="${skill}"] .hero-skill-name`,
+      )
+      if (nameEl) {
+        const full = heroSkillLabel(this.state.heroUnit?.defId, skill)
+        nameEl.textContent = full.length > 2 ? full.slice(0, 2) : full
+      }
+      const skillBtn = this.el.heroSkillBar.querySelector<HTMLButtonElement>(
+        `.hero-skill[data-skill="${skill}"]`,
+      )
+      if (skillBtn) skillBtn.title = heroSkillLabel(this.state.heroUnit?.defId, skill)
+
       const upBtn = this.el.heroSkillBar.querySelector<HTMLButtonElement>(
         `.hero-skill-up[data-upgrade="${skill}"]`,
       )
       if (upBtn) {
         const cost = this.state.heroUpgradeCost(skill)
-        const rLocked = skill === 'r' && this.state.wave < HERO_SKILLS.rUnlockWave
+        const rLocked = skill === 'r' && this.state.wave < unlockWave
         const maxed = cost == null
         upBtn.classList.toggle('is-max', maxed)
         upBtn.classList.toggle('is-locked', rLocked)
         const canShow = !maxed && !rLocked
         upBtn.disabled = !canShow
         upBtn.classList.toggle('is-poor', canShow && this.state.gold < (cost ?? Infinity))
+        const label = heroSkillLabel(this.state.heroUnit?.defId, skill)
         if (canShow) {
-          upBtn.title = `升级 ${HERO_SKILLS[skill].label}（${cost} 金）`
+          upBtn.title = `升级 ${label}（${cost} 金）`
           upBtn.textContent = '+'
         } else if (rLocked) {
-          upBtn.title = `第 ${HERO_SKILLS.rUnlockWave} 波后可学大招`
+          upBtn.title = `第 ${unlockWave} 波后可学大招`
         } else {
           upBtn.title = '已满级'
         }
@@ -856,12 +1127,19 @@ export class GameApp {
     const ePassive = this.el.heroSkillBar.querySelector<HTMLElement>('[data-passive="e"]')
     eBtn?.classList.toggle('is-unlearned', eLv <= 0)
     if (ePassive) {
-      ePassive.textContent =
-        eLv > 0 ? `${Math.round(HERO_SKILLS.e.dodgeChance[eLv - 1] * 100)}%` : '—'
+      if (this.state.isBusinessMan()) {
+        ePassive.textContent =
+          eLv > 0 ? `+${BM_SKILLS.e.healPerTick[eLv - 1]}/0.5s` : '—'
+      } else {
+        ePassive.textContent =
+          eLv > 0 ? `${Math.round(HERO_SKILLS.e.dodgeChance[eLv - 1] * 100)}%` : '—'
+      }
     }
 
     const rBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="r"]')
     rBtn?.classList.toggle('is-aiming', this.state.heroAimingR)
+    const wSkillBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="w"]')
+    wSkillBtn?.classList.toggle('is-aiming', this.state.heroAimingW)
   }
 
   private createCrystalView() {
@@ -1285,21 +1563,43 @@ export class GameApp {
     })
   }
 
+  private isHeroBuffShopOpenable() {
+    return (
+      this.state.playMode === 'hero' &&
+      this.state.heroUid != null &&
+      (this.state.phase === 'combat' || this.state.phase === 'victory')
+    )
+  }
+
+  /** 英雄局内商店：增益货架（非兵卡） */
+  private isHeroBuffShopMode() {
+    return this.state.playMode === 'hero' && this.state.heroUid != null
+  }
+
   private openShop() {
-    if (this.state.phase !== 'shop') return
+    const heroBuff = this.isHeroBuffShopOpenable()
+    if (this.state.phase !== 'shop' && !heroBuff) return
     this.fps.uiBlocking = true
     if (this.fpsMode && this.state.fpsBuilding) this.fps.unlockPointer()
-    this.el.shopHint.textContent = '购入进编队 · 防御塔每波仅可上场 1 座'
-    this.state.refreshShopCatalog()
-    this.ensureShopSelection()
-    this.setShopQty(1)
+    this.el.shopModal.classList.toggle('shop-hero-buff', heroBuff)
+    if (heroBuff) {
+      this.el.shopHint.textContent = '购买永久增益 · 攻速会加快攻击动作'
+      this.selectedHeroBuffId = this.selectedHeroBuffId ?? 'atk'
+      this.shopPreview.clear()
+    } else {
+      this.el.shopHint.textContent = '购入进编队 · 防御塔每波仅可上场 1 座'
+      this.state.refreshShopCatalog()
+      this.ensureShopSelection()
+      this.setShopQty(1)
+      prefetchModelThumbs(this.state.shop.map((o) => o.defId))
+    }
     this.renderShopList()
-    prefetchModelThumbs(this.state.shop.map((o) => o.defId))
     this.el.shopModal.classList.remove('hidden')
     this.el.shopModal.setAttribute('aria-hidden', 'false')
   }
 
   private setShopCategory(cat: 'heroes' | 'turrets') {
+    if (this.isHeroBuffShopMode()) return
     if (this.shopCategory === cat) return
     this.shopCategory = cat
     this.selectedShopDefId = null
@@ -1325,6 +1625,7 @@ export class GameApp {
 
   private closeShop(options?: { skipRelock?: boolean }) {
     this.el.shopModal.classList.add('hidden')
+    this.el.shopModal.classList.remove('shop-hero-buff')
     this.el.shopModal.setAttribute('aria-hidden', 'true')
     this.shopPreview.clear()
     this.syncFpsUiBlocking()
@@ -1360,8 +1661,26 @@ export class GameApp {
   }
 
   private updateShopBuyButton() {
-    const defId = this.selectedShopDefId
     const btn = this.el.shopBuyBtn
+    if (this.isHeroBuffShopMode()) {
+      const buff = this.selectedHeroBuffId
+      if (!buff) {
+        btn.disabled = true
+        btn.textContent = '购买'
+        return
+      }
+      const cost = this.state.heroBuffCost(buff)
+      if (cost == null) {
+        btn.textContent = '已满级'
+        btn.disabled = true
+        return
+      }
+      btn.textContent = `购买 · ${cost} 金`
+      btn.disabled = this.state.gold < cost || !this.state.canBuyHeroBuff(buff)
+      return
+    }
+
+    const defId = this.selectedShopDefId
     if (!defId) {
       btn.disabled = true
       btn.textContent = '购买'
@@ -1382,6 +1701,20 @@ export class GameApp {
   }
 
   private buySelectedShop() {
+    if (this.isHeroBuffShopMode()) {
+      if (!this.selectedHeroBuffId) return
+      if (this.state.buyHeroBuff(this.selectedHeroBuffId)) {
+        sound.play('buy')
+        this.showToast(this.state.message)
+        this.refreshUi()
+        this.renderShopList()
+      } else {
+        this.showToast(this.state.message)
+        this.refreshHudOnly()
+        this.updateShopBuyButton()
+      }
+      return
+    }
     if (!this.selectedShopDefId) return
     const qty = this.shopQty
     if (this.state.buy(this.selectedShopDefId, qty)) {
@@ -1417,6 +1750,11 @@ export class GameApp {
 
   private selectShopDef(defId: string) {
     this.selectedShopDefId = defId
+    this.renderShopList()
+  }
+
+  private selectHeroBuff(buff: HeroBuffId) {
+    this.selectedHeroBuffId = buff
     this.renderShopList()
   }
 
@@ -1595,8 +1933,9 @@ export class GameApp {
       return
     }
     if (e.code === 'Escape') {
-      if (this.state.playMode === 'hero' && this.state.heroAimingR) {
+      if (this.state.playMode === 'hero' && (this.state.heroAimingR || this.state.heroAimingW)) {
         this.state.cancelHeroRAim()
+        this.state.cancelHeroWAim()
         this.syncHeroAimRing()
         this.refreshHeroSkillBar()
         this.syncHeroAttackPendingUi()
@@ -1695,6 +2034,13 @@ export class GameApp {
         this.toggleBackpack()
         return
       }
+    }
+    if (this.isHeroBuffShopOpenable() && e.code === 'KeyN') {
+      e.preventDefault()
+      this.hideCtxMenu()
+      if (!this.el.shopModal.classList.contains('hidden')) this.closeShop()
+      else this.openShop()
+      return
     }
     if (e.code === 'KeyM') {
       sound.muted = !sound.muted
@@ -2465,6 +2811,23 @@ export class GameApp {
         return
       }
 
+      if (this.state.heroAimingW) {
+        const gp = this.groundPointFromPointer()
+        if (gp) {
+          const events = this.state.confirmHeroW(gp.x, gp.y)
+          if (events.length) {
+            this.handleCombatEvents(events)
+            this.syncHeroAimRing()
+            sound.play('drop')
+            this.refreshHeroSkillBar()
+          } else {
+            this.syncHeroAimRing()
+            if (this.state.message) this.showToast(this.state.message)
+          }
+        }
+        return
+      }
+
       if (this.state.heroAimingR) {
         const gp = this.groundPointFromPointer()
         if (gp) {
@@ -2509,7 +2872,10 @@ export class GameApp {
 
   private onPointerMove(e: PointerEvent) {
     this.setPointerFromEvent(e)
-    if (this.state.playMode === 'hero' && this.state.heroAimingR) {
+    if (
+      this.state.playMode === 'hero' &&
+      (this.state.heroAimingR || this.state.heroAimingW)
+    ) {
       this.syncHeroAimRing()
     }
     if (!this.dragUid || this.state.phase !== 'shop') return
@@ -2816,6 +3182,10 @@ export class GameApp {
       prep && this.state.playMode === 'hero' && this.state.heroUid == null
     const gunnerBuilding = gunnerPrep && this.state.fpsBuilding && this.fpsMode
     const showPrepChrome = legionPrep || gunnerPrep
+    const heroRun =
+      this.state.playMode === 'hero' &&
+      this.state.heroUid != null &&
+      (this.state.phase === 'combat' || this.state.phase === 'victory')
 
     this.syncPlacementGridVisibility()
     this.syncOrbitMouseButtons()
@@ -2843,9 +3213,9 @@ export class GameApp {
 
     this.el.btnFight.style.display =
       legionPrep || gunnerBuilding ? 'inline-flex' : 'none'
-    this.el.btnShop.style.display = showPrepChrome ? 'inline-flex' : 'none'
+    this.el.btnShop.style.display = showPrepChrome || heroRun ? 'inline-flex' : 'none'
     this.el.btnBackpack.style.display = showPrepChrome ? 'inline-flex' : 'none'
-    this.el.btnShop.classList.toggle('hidden', !showPrepChrome)
+    this.el.btnShop.classList.toggle('hidden', !(showPrepChrome || heroRun))
     this.el.btnBackpack.classList.toggle('hidden', !showPrepChrome)
     this.el.btnRestart.style.display = 'none'
 
@@ -2865,7 +3235,14 @@ export class GameApp {
       !(this.fpsMode && !this.state.fpsBuilding)
     document.getElementById('action-bar')!.style.display = showActionBar ? '' : 'none'
 
-    if (!prep || this.state.playMode === 'hero') {
+    if (this.state.playMode === 'hero') {
+      this.selectedLoadoutId = null
+      this.setDeployCamera(false)
+      if (atMenu || this.state.phase === 'defeat' || heroPick) {
+        this.closeShop()
+        this.closeBackpack()
+      }
+    } else if (!prep) {
       this.closeShop()
       this.closeBackpack()
       this.selectedLoadoutId = null
@@ -2887,6 +3264,39 @@ export class GameApp {
 
   private renderShopList() {
     this.el.shop.innerHTML = ''
+
+    if (this.isHeroBuffShopMode()) {
+      this.el.shopTabHeroes.classList.remove('active')
+      this.el.shopTabTurrets.classList.remove('active')
+      this.el.shopAsideLabel.textContent = '增益一览'
+      if (!this.selectedHeroBuffId || !HERO_BUFF_IDS.includes(this.selectedHeroBuffId)) {
+        this.selectedHeroBuffId = 'atk'
+      }
+      for (const id of HERO_BUFF_IDS) {
+        const def = HERO_BUFFS[id]
+        const lv = this.state.heroBuffLevel(id)
+        const cost = this.state.heroBuffCost(id)
+        const accent = `#${def.color.toString(16).padStart(6, '0')}`
+        const item = document.createElement('button')
+        item.type = 'button'
+        item.className =
+          'shop-side-item' + (this.selectedHeroBuffId === id ? ' selected' : '')
+        item.style.setProperty('--accent', accent)
+        item.innerHTML = `
+          <span class="shape-dot" style="background:var(--accent)"></span>
+          <span class="shop-side-copy">
+            <strong>${def.label}</strong>
+            <small>Lv${lv}/${def.maxLevel} · ${def.tag}</small>
+          </span>
+          <span class="shop-side-cost">${cost ?? 'MAX'}</span>
+        `
+        item.addEventListener('click', () => this.selectHeroBuff(id))
+        this.el.shop.appendChild(item)
+      }
+      this.renderShopDetail()
+      return
+    }
+
     this.ensureShopSelection()
 
     this.el.shopTabHeroes.classList.toggle('active', this.shopCategory === 'heroes')
@@ -2918,6 +3328,45 @@ export class GameApp {
   }
 
   private renderShopDetail() {
+    if (this.isHeroBuffShopMode()) {
+      const buff = this.selectedHeroBuffId
+      if (!buff) {
+        this.el.shopDetailName.textContent = '—'
+        this.el.shopDetailRole.textContent = '—'
+        this.el.shopDetailMeta.innerHTML = ''
+        this.el.shopDetailDesc.textContent = '选择一项增益'
+        this.shopPreview.clear()
+        this.updateShopBuyButton()
+        return
+      }
+      const def = HERO_BUFFS[buff]
+      const lv = this.state.heroBuffLevel(buff)
+      const accent = `#${def.color.toString(16).padStart(6, '0')}`
+      this.el.shopDetailCanvas.parentElement?.style.setProperty('--accent', accent)
+      this.shopPreview.clear()
+      this.el.shopDetailName.textContent = def.label
+      this.el.shopDetailRole.textContent = def.tag
+      const hero = this.state.heroUnit
+      let nextLine = '已满级'
+      if (buff === 'atk' && lv < def.maxLevel) {
+        nextLine = `下级 +${HERO_BUFFS.atk.perLevel[lv]} 攻击`
+      } else if (buff === 'hp' && lv < def.maxLevel) {
+        nextLine = `下级 +${HERO_BUFFS.hp.perLevel[lv]} 生命`
+      } else if (buff === 'atkSpeed' && lv < def.maxLevel) {
+        nextLine = `下级攻速 ×${HERO_BUFFS.atkSpeed.mulAtLevel[lv].toFixed(2)}`
+      }
+      this.el.shopDetailMeta.innerHTML = `
+        <span class="shop-stat"><em>等级</em><b>${lv}/${def.maxLevel}</b></span>
+        <span class="shop-stat"><em>当前攻击</em><b>${hero?.atk ?? '—'}</b></span>
+        <span class="shop-stat"><em>当前生命</em><b>${hero ? `${Math.ceil(hero.hp)}/${hero.maxHp}` : '—'}</b></span>
+        <span class="shop-stat"><em>攻速</em><b>×${this.state.heroAttackSpeedMul().toFixed(2)}</b></span>
+        <span class="shop-stat"><em>下级</em><b>${nextLine}</b></span>
+      `
+      this.el.shopDetailDesc.textContent = def.desc
+      this.updateShopBuyButton()
+      return
+    }
+
     const defId = this.selectedShopDefId
     if (!defId) {
       this.el.shopDetailName.textContent = '—'
@@ -3425,6 +3874,7 @@ export class GameApp {
         this.triggerAttackAnimNear(ev.fromX, ev.fromY)
       } else if (ev.type === 'block') {
         this.fx.spawnBlock(ev.x, ev.y, ev.color)
+        this.dmgFloat.spawnFromEvent(ev)
       } else if (ev.type === 'projectile' && ev.style) {
         this.fx.spawnProjectile(
           ev.fromX ?? ev.x,
@@ -3447,6 +3897,7 @@ export class GameApp {
         )
       } else if (ev.type === 'heal') {
         sound.play('heal')
+        this.dmgFloat.spawnFromEvent(ev)
       } else if (ev.type === 'skill') {
         this.fx.spawnSkill(
           ev.x,
@@ -3467,6 +3918,10 @@ export class GameApp {
         if (ev.skillId === 'hero_r') {
           this.playHeroInteractAnim()
         }
+        if (ev.skillId === 'hero_bm_r' || ev.skillId === 'hero_bm_w') {
+          // 商人施法：短 Interact
+          this.playHeroInteractAnim()
+        }
       }
     }
   }
@@ -3484,19 +3939,21 @@ export class GameApp {
     })
   }
 
-  /** 英雄 R：播 Interact（施放禁锢穹顶） */
+  /** 英雄 R：播 Interact；用 skillAnimUntil 保证播完切回 Idle/Run */
   private playHeroInteractAnim() {
     const hero = this.state.heroUnit
     if (!hero) return
     const view = this.unitViews.get(hero.uid)
     if (!view?.character) return
-    view.character.play('Interact', 0.08, { once: true, force: true })
+    const dur = view.character.play('Interact', 0.08, { once: true, force: true })
+    const lockSec = Math.max(0.45, Math.min(2.2, dur || 1.0))
+    view.skillAnimUntil = performance.now() + lockSec * 1000
   }
 
   /** 在攻击起点附近找到人模单位并播攻击动画 */
   private triggerAttackAnimNear(fromX?: number, fromY?: number) {
     if (fromX == null || fromY == null) return
-    let best: { view: UnitView; d: number } | null = null
+    let best: { view: UnitView; d: number; mul: number } | null = null
     for (const view of this.unitViews.values()) {
       if (!view.hasCharacterModel || !view.character) continue
       const u =
@@ -3505,9 +3962,10 @@ export class GameApp {
       if (!u || u.hp <= 0) continue
       const d = Math.hypot(u.x - fromX, u.y - fromY)
       if (d > 0.55) continue
-      if (!best || d < best.d) best = { view, d }
+      const mul = u.attackAnimMul ?? 1
+      if (!best || d < best.d) best = { view, d, mul }
     }
-    if (best) triggerUnitAttackAnim(best.view)
+    if (best) triggerUnitAttackAnim(best.view, { timeScale: best.mul })
   }
 
   private onResize() {
@@ -3668,6 +4126,7 @@ export class GameApp {
         this.heroCageHandle = null
       }
     }
+    this.syncHeroZoneVisuals(t)
     if (this.state.playMode === 'hero') {
       this.syncHeroAimRing()
       this.syncHeroLockOn(t, dt)
@@ -3682,6 +4141,7 @@ export class GameApp {
 
     this.arenaDecor?.update(t)
     this.fx.update(dt)
+    this.dmgFloat.update(dt)
 
     if (!this.el.shopModal.classList.contains('hidden')) {
       this.shopPreview.update(dt)

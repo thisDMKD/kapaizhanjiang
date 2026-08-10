@@ -288,6 +288,24 @@ export const HERO_CARDS: UnitDef[] = [
     model: 'Astronaut.glb',
     kind: 'hero',
   },
+  {
+    id: 'business_man',
+    name: '商人',
+    role: 'mage',
+    shape: 'diamond',
+    color: 0xf59e0b,
+    cost: 0,
+    maxHp: 90,
+    atk: 28,
+    attackInterval: 1.05,
+    /** 短距火弹 */
+    range: 3.6,
+    moveSpeed: 2.75,
+    radius: 0.36,
+    height: 1.05,
+    model: 'Business Man.glb',
+    kind: 'hero',
+  },
 ]
 
 const unitMap = new Map<string, UnitDef>(
@@ -776,6 +794,137 @@ export function heroSkillUpgradeCost(skill: HeroSkillId, currentLevel: number): 
   if (currentLevel < 0 || currentLevel >= max) return null
   const table = skill === 'r' ? HERO_SKILLS.ultiUpgradeCost : HERO_SKILLS.basicUpgradeCost
   return table[currentLevel] ?? null
+}
+
+/** 商人（Business Man）：风火法师技能组 */
+export const BM_SKILLS = {
+  regenPerSec: 3,
+  color: 0xf59e0b,
+  colorSoft: 0xfbbf24,
+  colorDeep: 0xb45309,
+  attackAcquireRange: 30,
+  rUnlockWave: 10,
+  q: {
+    key: 'KeyQ',
+    label: '狂风',
+    maxLevel: 4,
+    radius: 5.0,
+    duration: 3,
+    /** 减速比例 14/16/18/20% → mul = 1 - pct */
+    slowPct: [0.14, 0.16, 0.18, 0.2] as const,
+    knockDamage: [20, 24, 28, 32] as const,
+    knockDist: 2.0,
+    cooldown: [9, 8, 7, 6] as const,
+  },
+  w: {
+    key: 'KeyW',
+    label: '火矢',
+    maxLevel: 4,
+    impactDamage: [25, 30, 35, 40] as const,
+    zoneRadius: 2.2,
+    zoneDuration: 6.5,
+    tickInterval: 0.5,
+    tickDamage: [10, 12, 14, 16] as const,
+    maxZones: 6,
+    /** 充能间隔（秒） */
+    chargeInterval: [5, 4, 3, 2.5] as const,
+    maxCharges: 3,
+    castRange: 9,
+  },
+  e: {
+    key: 'KeyE',
+    label: '浴火',
+    maxLevel: 4,
+    passive: true as const,
+    healPerTick: [1, 2, 3, 4] as const,
+    tickInterval: 0.5,
+  },
+  r: {
+    key: 'KeyR',
+    label: '炎扇',
+    maxLevel: 3,
+    radius: 7.5,
+    angleDeg: 75,
+    damage: [20, 30, 40] as const,
+    windDamage: [20, 30, 40] as const,
+    windRadius: 2.5,
+    windStun: 1,
+    cooldown: 18,
+  },
+  /** Q 风区蔓延出的较弱火区 */
+  spreadFire: {
+    radius: 1.8,
+    duration: 4,
+    tickInterval: 0.5,
+    tickDamage: 6,
+    windCoverNeed: 1,
+    /** 沿风区（英雄）移动方向的蔓延步距 */
+    step: 2.0,
+  },
+} as const
+
+export function isBusinessManHero(defId: string | undefined | null): boolean {
+  return defId === 'business_man'
+}
+
+/** 当前英雄技能显示名 */
+export function heroSkillLabel(defId: string | null | undefined, skill: HeroSkillId): string {
+  if (isBusinessManHero(defId)) return BM_SKILLS[skill].label
+  return HERO_SKILLS[skill].label
+}
+
+/** 英雄商店：三线永久增益（本局） */
+export type HeroBuffId = 'atk' | 'hp' | 'atkSpeed'
+
+export const HERO_BUFFS = {
+  atk: {
+    id: 'atk' as const,
+    label: '锋刃',
+    tag: '攻击',
+    desc: '永久提升攻击力。可多次购买叠层。',
+    color: 0xf97316,
+    maxLevel: 5,
+    /** 升到该级时增加的攻击 */
+    perLevel: [4, 4, 5, 5, 6] as const,
+    cost: [12, 18, 26, 36, 48] as const,
+  },
+  hp: {
+    id: 'hp' as const,
+    label: '坚体',
+    tag: '生命',
+    desc: '永久提升生命上限，并立即回复等量生命。',
+    color: 0x22c55e,
+    maxLevel: 5,
+    perLevel: [40, 40, 50, 50, 60] as const,
+    cost: [12, 18, 26, 36, 48] as const,
+  },
+  atkSpeed: {
+    id: 'atkSpeed' as const,
+    label: '狂意',
+    tag: '攻速',
+    desc: '提升攻速；普攻前摇/后摇缩短，攻击动作同步加快。',
+    color: 0xeab308,
+    maxLevel: 5,
+    /** 该级时的总攻速倍率（相对基础） */
+    mulAtLevel: [1.15, 1.3, 1.45, 1.6, 1.75] as const,
+    cost: [14, 20, 28, 40, 54] as const,
+  },
+} as const
+
+export const HERO_BUFF_IDS: HeroBuffId[] = ['atk', 'hp', 'atkSpeed']
+
+export function heroBuffUpgradeCost(buff: HeroBuffId, currentLevel: number): number | null {
+  const def = HERO_BUFFS[buff]
+  if (currentLevel < 0 || currentLevel >= def.maxLevel) return null
+  return def.cost[currentLevel] ?? null
+}
+
+/** 当前攻速等级对应的倍率（0 级 = 1） */
+export function heroAtkSpeedMul(level: number): number {
+  if (level <= 0) return 1
+  const table = HERO_BUFFS.atkSpeed.mulAtLevel
+  const i = Math.min(level, table.length) - 1
+  return table[i] ?? 1
 }
 
 /** FPS 化身（枪兵） */

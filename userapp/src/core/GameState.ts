@@ -3,7 +3,13 @@ import {
   HERO_BOARD,
   HERO_ARENA,
   HERO_SKILLS,
+  HERO_BUFFS,
+  BM_SKILLS,
   heroSkillUpgradeCost,
+  heroBuffUpgradeCost,
+  heroAtkSpeedMul,
+  heroSkillLabel,
+  isBusinessManHero,
   getUnitDef,
   isTurretId,
   PLAYER_CARDS,
@@ -20,6 +26,7 @@ import {
   enemyWaveStatMul,
   type BoardLayout,
   type HeroSkillId,
+  type HeroBuffId,
   type StarLevel,
   type Team,
   type UnitDef,
@@ -116,6 +123,8 @@ export interface UnitInstance {
   shieldHp?: number
   /** 移动动画速率（如 R 罩内加速时同步跑步） */
   animSpeedMul?: number
+  /** 普攻动作播放速率（攻速增益） */
+  attackAnimMul?: number
   /**
    * 普攻挥击：前摇到出拳/出脚才结算伤害，后摇结束才可再动/再攻。
    * 移动会取消（见 cancelAttackSwing）。
@@ -187,6 +196,10 @@ export interface CombatEvent {
   duration?: number
   /** 技能演出：enrage / thorns / multishot / leap / regen / spit / turret_* */
   skillId?: string
+  /** 飘字数值（伤害 / 治疗 / 护盾吸收等） */
+  amount?: number
+  /** 飘字文案覆盖（如「闪避」「格挡」）；有则优先于 amount */
+  floatText?: string
 }
 
 export interface FuseResult {
@@ -240,6 +253,30 @@ type PendingShot = {
   attackerDefId?: string
   /** 防御塔命中效果 */
   turretHit?: TurretSkillId
+}
+
+/** 商人火区 */
+export type HeroFireZone = {
+  id: number
+  x: number
+  y: number
+  radius: number
+  left: number
+  tickDamage: number
+  tickInterval: number
+  tickAcc: number
+  /** 被风区连续覆盖累计秒 */
+  windCoverAcc: number
+  kind: 'w' | 'spread'
+}
+
+/** 商人风区 */
+export type HeroWindZone = {
+  x: number
+  y: number
+  radius: number
+  left: number
+  slowMul: number
 }
 
 export class GameState {
@@ -298,8 +335,25 @@ export class GameState {
   heroCdR = 0
   /** 技能等级：0=未学习；Q/W/E 最高 4，R 最高 3 */
   heroSkillLv: Record<HeroSkillId, number> = { q: 0, w: 0, e: 0, r: 0 }
+  /** 商店增益等级：攻击 / 生命 / 攻速 */
+  heroBuffLv: Record<HeroBuffId, number> = { atk: 0, hp: 0, atkSpeed: 0 }
   /** R 瞄准中 */
   heroAimingR = false
+  /** 商人 W 火矢瞄准中 */
+  heroAimingW = false
+  /** 商人火区 */
+  heroFireZones: HeroFireZone[] = []
+  /** 商人风区（同时最多 1） */
+  heroWindZone: HeroWindZone | null = null
+  /** 风区跟随期间的移动方向（用于火区蔓延） */
+  private heroWindMoveDir = { x: 0, y: -1 }
+  private heroWindPrevPos: { x: number; y: number } | null = null
+  /** 商人 W 充能 */
+  heroWCharges = 0
+  heroWChargeAcc = 0
+  /** 商人 E 浴火回血累计 */
+  private heroEHealAcc = 0
+  private nextFireZoneId = 1
   /** 禁锢罩运行时 */
   heroCage: { x: number; y: number; radius: number; left: number } | null = null
   /** Q 翻滚位移中 */
@@ -1210,7 +1264,15 @@ export class GameState {
     this.heroCdQ = 0
     this.heroCdW = 0
     this.heroCdR = 0
-    this.heroSkillLv = { q: 0, w: 0, e: 0, r: 0 }
+    // 测试：出场默认全技能 1 级
+    this.heroSkillLv = { q: 1, w: 1, e: 1, r: 1 }
+    this.heroBuffLv = { atk: 0, hp: 0, atkSpeed: 0 }
+    this.heroWCharges = isBusinessManHero(defId) ? BM_SKILLS.w.maxCharges : 0
+    this.heroWChargeAcc = 0
+    this.heroEHealAcc = 0
+    this.heroFireZones = []
+    this.heroWindZone = null
+    this.heroAimingW = false
     this.heroReviveLeft = null
     this.clearHeroFieldEffects()
     this.placeHeroCrystals()
@@ -1220,7 +1282,10 @@ export class GameState {
     this.hasFoughtOnce = true
     this.spawnWaveEnemies()
     this.phase = 'combat'
-    this.message = `英雄模式 · ${def.name} 出战！花金币升级技能（R 需第 ${HERO_SKILLS.rUnlockWave} 波）`
+    const tip = isBusinessManHero(defId)
+      ? '商店(N)买增益 · 风火技能已开局 Lv1'
+      : '商店(N)买增益 · 技能已开局 Lv1'
+    this.message = `英雄模式 · ${def.name} 出战！${tip}`
     return true
   }
 
@@ -1315,6 +1380,16 @@ export class GameState {
     if (hero) this.cancelAttackSwing(hero)
   }
 
+  /** 是否商人英雄 */
+  isBusinessMan(): boolean {
+    return isBusinessManHero(this.heroUnit?.defId)
+  }
+
+  /** 当前技能显示名 */
+  activeHeroSkillLabel(skill: HeroSkillId): string {
+    return heroSkillLabel(this.heroUnit?.defId, skill)
+  }
+
   /** 当前技能等级（0=未学） */
   heroSkillLevel(skill: HeroSkillId): number {
     return this.heroSkillLv[skill] ?? 0
@@ -1329,7 +1404,8 @@ export class GameState {
   canUpgradeHeroSkill(skill: HeroSkillId): boolean {
     if (this.playMode !== 'hero') return false
     if (this.phase !== 'combat' && this.phase !== 'victory') return false
-    if (skill === 'r' && this.wave < HERO_SKILLS.rUnlockWave) return false
+    const unlockWave = this.isBusinessMan() ? BM_SKILLS.rUnlockWave : HERO_SKILLS.rUnlockWave
+    if (skill === 'r' && this.wave < unlockWave) return false
     return this.heroUpgradeCost(skill) != null
   }
 
@@ -1339,8 +1415,9 @@ export class GameState {
    */
   upgradeHeroSkill(skill: HeroSkillId): boolean {
     if (!this.canUpgradeHeroSkill(skill)) {
-      if (skill === 'r' && this.wave < HERO_SKILLS.rUnlockWave) {
-        this.message = `大招需第 ${HERO_SKILLS.rUnlockWave} 波后才能学习`
+      const unlockWave = this.isBusinessMan() ? BM_SKILLS.rUnlockWave : HERO_SKILLS.rUnlockWave
+      if (skill === 'r' && this.wave < unlockWave) {
+        this.message = `大招需第 ${unlockWave} 波后才能学习`
       } else if (this.heroUpgradeCost(skill) == null) {
         this.message = '该技能已满级'
       }
@@ -1354,13 +1431,81 @@ export class GameState {
     this.gold -= cost
     this.heroSkillLv[skill] += 1
     const lv = this.heroSkillLv[skill]
-    const name = HERO_SKILLS[skill].label
+    const name = this.activeHeroSkillLabel(skill)
+    if (skill === 'w' && this.isBusinessMan() && lv === 1) {
+      this.heroWCharges = 1
+      this.heroWChargeAcc = 0
+    }
     this.message = `${name} 升至 ${lv} 级（-${cost} 金）`
     return true
   }
 
-  /** Q：时间漫游 — 翻滚位移并回溯血量 */
+  heroBuffLevel(buff: HeroBuffId): number {
+    return this.heroBuffLv[buff] ?? 0
+  }
+
+  heroBuffCost(buff: HeroBuffId): number | null {
+    return heroBuffUpgradeCost(buff, this.heroBuffLevel(buff))
+  }
+
+  /** 当前攻速倍率（含未学 = 1） */
+  heroAttackSpeedMul(): number {
+    return heroAtkSpeedMul(this.heroBuffLevel('atkSpeed'))
+  }
+
+  canBuyHeroBuff(buff: HeroBuffId): boolean {
+    if (this.playMode !== 'hero' || !this.heroUid) return false
+    if (this.phase !== 'combat' && this.phase !== 'victory') return false
+    return this.heroBuffCost(buff) != null
+  }
+
+  /** 商店购买一层增益 */
+  buyHeroBuff(buff: HeroBuffId): boolean {
+    if (!this.canBuyHeroBuff(buff)) {
+      if (this.heroBuffCost(buff) == null) this.message = '该增益已满级'
+      return false
+    }
+    const cost = this.heroBuffCost(buff)!
+    if (this.gold < cost) {
+      this.message = `金币不足（需要 ${cost}）`
+      return false
+    }
+    const hero = this.heroUnit
+    if (!hero) {
+      this.message = '没有可强化的英雄'
+      return false
+    }
+
+    this.gold -= cost
+    this.heroBuffLv[buff] += 1
+    const lv = this.heroBuffLv[buff]
+    const def = HERO_BUFFS[buff]
+
+    if (buff === 'atk') {
+      const add = HERO_BUFFS.atk.perLevel[lv - 1]
+      hero.atk += add
+      this.message = `${def.label} Lv${lv}：攻击 +${add}（-${cost} 金）`
+    } else if (buff === 'hp') {
+      const add = HERO_BUFFS.hp.perLevel[lv - 1]
+      hero.maxHp += add
+      if (hero.hp > 0) hero.hp = Math.min(hero.maxHp, hero.hp + add)
+      else hero.hp = 0 // 阵亡中只抬上限，复活满血用新 maxHp
+      this.message = `${def.label} Lv${lv}：生命 +${add}（-${cost} 金）`
+    } else {
+      const mul = heroAtkSpeedMul(lv)
+      hero.attackAnimMul = mul
+      this.message = `${def.label} Lv${lv}：攻速 ×${mul.toFixed(2)}（-${cost} 金）`
+    }
+    return true
+  }
+
+  /** Q：宇航员时间漫游 / 商人狂风 */
   castHeroQ(dirX: number, dirZ: number): CombatEvent[] {
+    if (this.isBusinessMan()) return this.castBusinessQ()
+    return this.castAstronautQ(dirX, dirZ)
+  }
+
+  private castAstronautQ(dirX: number, dirZ: number): CombatEvent[] {
     const events: CombatEvent[] = []
     if (this.playMode !== 'hero' || this.phase !== 'combat') return events
     const hero = this.heroUnit
@@ -1374,6 +1519,7 @@ export class GameState {
     this.heroAttackUid = null
     this.heroMoveTarget = null
     this.heroAimingR = false
+    this.heroAimingW = false
     this.heroAttackPending = false
     const dist = HERO_SKILLS.q.distance[lv - 1]
     const cd = HERO_SKILLS.q.cooldown[lv - 1]
@@ -1384,7 +1530,6 @@ export class GameState {
     const fromY = hero.y
     let toX = fromX + dx
     let toY = fromY + dy
-    // 预钳制落点
     const probe = { ...hero, x: toX, y: toY }
     this.clampHeroToBoard(probe)
     toX = probe.x
@@ -1394,6 +1539,7 @@ export class GameState {
 
     const rewindHp = this.heroHpAtRewind()
     if (rewindHp > hero.hp) {
+      const gained = Math.min(hero.maxHp, rewindHp) - hero.hp
       hero.hp = Math.min(hero.maxHp, rewindHp)
       events.push({
         type: 'heal',
@@ -1401,6 +1547,7 @@ export class GameState {
         y: hero.y,
         team: 'player',
         color: getUnitDef(hero.defId).color,
+        amount: gained,
       })
     }
 
@@ -1428,8 +1575,79 @@ export class GameState {
     return events
   }
 
-  /** W：时间膨胀 — 脚下范围减速 */
+  /** 商人 Q：身周风区 + 击退伤害 */
+  private castBusinessQ(): CombatEvent[] {
+    const events: CombatEvent[] = []
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return events
+    const hero = this.heroUnit
+    const lv = this.heroSkillLevel('q')
+    if (lv <= 0) {
+      this.message = '尚未学习狂风'
+      return events
+    }
+    if (!hero || hero.hp <= 0 || this.heroCdQ > 0) return events
+    this.cancelAttackSwing(hero)
+    this.heroAimingR = false
+    this.heroAimingW = false
+    this.heroAttackPending = false
+
+    const radius = BM_SKILLS.q.radius
+    const slowMul = 1 - BM_SKILLS.q.slowPct[lv - 1]
+    const knockDmg = BM_SKILLS.q.knockDamage[lv - 1]
+    const knockDist = BM_SKILLS.q.knockDist
+    const duration = BM_SKILLS.q.duration
+
+    this.heroWindZone = {
+      x: hero.x,
+      y: hero.y,
+      radius,
+      left: duration,
+      slowMul,
+    }
+    const fdx = hero.faceDx ?? 0
+    const fdy = hero.faceDz ?? -1
+    const flen = Math.hypot(fdx, fdy) || 1
+    this.heroWindMoveDir = { x: fdx / flen, y: fdy / flen }
+    this.heroWindPrevPos = { x: hero.x, y: hero.y }
+    this.heroCdQ = BM_SKILLS.q.cooldown[lv - 1]
+
+    for (const e of this.enemyUnits) {
+      if (e.hp <= 0) continue
+      const d = Math.hypot(e.x - hero.x, e.y - hero.y)
+      if (d > radius) continue
+      e.slowMul = Math.min(e.slowMul ?? 1, slowMul)
+      e.slowLeft = Math.max(e.slowLeft ?? 0, duration)
+      // 击退
+      const len = d > 0.05 ? d : 1
+      const nx = (e.x - hero.x) / len
+      const ny = (e.y - hero.y) / len
+      e.x += nx * knockDist
+      e.y += ny * knockDist
+      this.clampUnitToHeroArena(e)
+      this.applyDamageToTarget(e, knockDmg, false, events, { attacker: hero })
+    }
+
+    events.push({
+      type: 'skill',
+      skillId: 'hero_bm_q',
+      x: hero.x,
+      y: hero.y,
+      team: 'player',
+      color: BM_SKILLS.colorSoft,
+    })
+    return events
+  }
+
+  /** W：宇航员时间膨胀 / 商人进入火矢瞄准 */
   castHeroW(): CombatEvent[] {
+    if (this.isBusinessMan()) {
+      this.beginHeroWAim()
+      return []
+    }
+    return this.castAstronautW()
+  }
+
+  private castAstronautW(): CombatEvent[] {
     const events: CombatEvent[] = []
     if (this.playMode !== 'hero' || this.phase !== 'combat') return events
     const hero = this.heroUnit
@@ -1463,14 +1681,100 @@ export class GameState {
     return events
   }
 
-  beginHeroRAim() {
+  beginHeroWAim() {
     if (this.playMode !== 'hero' || this.phase !== 'combat') return
-    if (!this.heroUnit || this.heroUnit.hp <= 0 || this.heroCdR > 0) return
-    if (this.heroSkillLevel('r') <= 0) {
-      this.message = '尚未学习禁锢穹顶'
+    if (!this.isBusinessMan()) return
+    const hero = this.heroUnit
+    const lv = this.heroSkillLevel('w')
+    if (lv <= 0) {
+      this.message = '尚未学习火矢'
+      return
+    }
+    if (!hero || hero.hp <= 0) return
+    if (this.heroWCharges < 1) {
+      this.message = '火矢充能不足'
       return
     }
     this.heroAttackPending = false
+    this.heroAimingR = false
+    this.heroAimingW = true
+  }
+
+  cancelHeroWAim() {
+    this.heroAimingW = false
+  }
+
+  /** 商人 W：火矢落点 */
+  confirmHeroW(x: number, y: number): CombatEvent[] {
+    const events: CombatEvent[] = []
+    if (!this.heroAimingW || !this.isBusinessMan()) return events
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return events
+    const hero = this.heroUnit
+    const lv = this.heroSkillLevel('w')
+    if (!hero || hero.hp <= 0 || lv <= 0 || this.heroWCharges < 1) {
+      this.heroAimingW = false
+      return events
+    }
+    let tx = x
+    let ty = y
+    const dx = tx - hero.x
+    const dy = ty - hero.y
+    const dist = Math.hypot(dx, dy)
+    const maxR = BM_SKILLS.w.castRange
+    if (dist > maxR && dist > 0.01) {
+      tx = hero.x + (dx / dist) * maxR
+      ty = hero.y + (dy / dist) * maxR
+    }
+    this.heroAimingW = false
+    this.heroWCharges -= 1
+    this.cancelAttackSwing(hero)
+    if (Math.hypot(dx, dy) > 0.05) {
+      hero.faceDx = dx
+      hero.faceDz = dy
+    }
+
+    const impact = BM_SKILLS.w.impactDamage[lv - 1]
+    const zoneR = BM_SKILLS.w.zoneRadius
+    for (const e of this.enemyUnits) {
+      if (e.hp <= 0) continue
+      if (Math.hypot(e.x - tx, e.y - ty) <= zoneR) {
+        this.applyDamageToTarget(e, impact, false, events, { attacker: hero })
+      }
+    }
+    this.pushFireZone({
+      x: tx,
+      y: ty,
+      radius: zoneR,
+      left: BM_SKILLS.w.zoneDuration,
+      tickDamage: BM_SKILLS.w.tickDamage[lv - 1],
+      tickInterval: BM_SKILLS.w.tickInterval,
+      kind: 'w',
+    })
+    events.push({
+      type: 'skill',
+      skillId: 'hero_bm_w',
+      x: tx,
+      y: ty,
+      fromX: hero.x,
+      fromY: hero.y,
+      toX: tx,
+      toY: ty,
+      team: 'player',
+      color: BM_SKILLS.color,
+    })
+    return events
+  }
+
+  beginHeroRAim() {
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return
+    if (!this.heroUnit || this.heroUnit.hp <= 0 || this.heroCdR > 0) return
+    const lv = this.heroSkillLevel('r')
+    if (lv <= 0) {
+      this.message = this.isBusinessMan() ? '尚未学习炎扇' : '尚未学习禁锢穹顶'
+      return
+    }
+    this.heroAttackPending = false
+    this.heroAimingW = false
     this.heroAimingR = true
   }
 
@@ -1478,8 +1782,13 @@ export class GameState {
     this.heroAimingR = false
   }
 
-  /** R：确认落点，生成禁锢罩 */
+  /** R：宇航员禁锢罩 / 商人炎扇 */
   confirmHeroR(x: number, y: number): CombatEvent[] {
+    if (this.isBusinessMan()) return this.confirmBusinessR(x, y)
+    return this.confirmAstronautR(x, y)
+  }
+
+  private confirmAstronautR(x: number, y: number): CombatEvent[] {
     const events: CombatEvent[] = []
     if (!this.heroAimingR) return events
     if (this.playMode !== 'hero' || this.phase !== 'combat') return events
@@ -1513,6 +1822,135 @@ export class GameState {
       color: HERO_SKILLS.colorSoft,
     })
     return events
+  }
+
+  private confirmBusinessR(x: number, y: number): CombatEvent[] {
+    const events: CombatEvent[] = []
+    if (!this.heroAimingR) return events
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return events
+    const hero = this.heroUnit
+    const lv = this.heroSkillLevel('r')
+    if (!hero || hero.hp <= 0 || this.heroCdR > 0 || lv <= 0) {
+      this.heroAimingR = false
+      return events
+    }
+    this.heroAimingR = false
+    this.heroCdR = BM_SKILLS.r.cooldown
+    this.cancelAttackSwing(hero)
+
+    let fdx = x - hero.x
+    let fdy = y - hero.y
+    if (Math.hypot(fdx, fdy) < 0.05) {
+      fdx = hero.faceDx ?? 0
+      fdy = hero.faceDz ?? -1
+    }
+    const flen = Math.hypot(fdx, fdy) || 1
+    fdx /= flen
+    fdy /= flen
+    hero.faceDx = fdx
+    hero.faceDz = fdy
+
+    const radius = BM_SKILLS.r.radius
+    const halfAng = (BM_SKILLS.r.angleDeg * Math.PI) / 180 / 2
+    const dmg = BM_SKILLS.r.damage[lv - 1]
+    const windDmg = BM_SKILLS.r.windDamage[lv - 1]
+    const windR = BM_SKILLS.r.windRadius
+    const stun = BM_SKILLS.r.windStun
+
+    for (const e of this.enemyUnits) {
+      if (e.hp <= 0) continue
+      if (!this.pointInFan(hero.x, hero.y, fdx, fdy, radius, halfAng, e.x, e.y)) continue
+      this.applyDamageToTarget(e, dmg, false, events, { attacker: hero })
+    }
+
+    // 整次 R 只激起一次火风：取扇形内第一个火区中心
+    let windZone: HeroFireZone | null = null
+    for (const z of this.heroFireZones) {
+      if (this.pointInFan(hero.x, hero.y, fdx, fdy, radius, halfAng, z.x, z.y)) {
+        windZone = z
+        break
+      }
+    }
+    if (windZone) {
+      for (const e of this.enemyUnits) {
+        if (e.hp <= 0) continue
+        if (Math.hypot(e.x - windZone.x, e.y - windZone.y) > windR) continue
+        this.applyDamageToTarget(e, windDmg, false, events, { attacker: hero })
+        e.stunLeft = Math.max(e.stunLeft ?? 0, stun)
+      }
+      events.push({
+        type: 'skill',
+        skillId: 'hero_bm_windfire',
+        x: windZone.x,
+        y: windZone.y,
+        team: 'player',
+        color: BM_SKILLS.color,
+      })
+    }
+
+    events.push({
+      type: 'skill',
+      skillId: 'hero_bm_r',
+      x: hero.x + fdx * radius * 0.55,
+      y: hero.y + fdy * radius * 0.55,
+      fromX: hero.x,
+      fromY: hero.y,
+      toX: hero.x + fdx * radius,
+      toY: hero.y + fdy * radius,
+      team: 'player',
+      color: BM_SKILLS.colorSoft,
+    })
+    return events
+  }
+
+  private pointInFan(
+    ox: number,
+    oy: number,
+    dirX: number,
+    dirY: number,
+    radius: number,
+    halfAng: number,
+    px: number,
+    py: number,
+  ): boolean {
+    const dx = px - ox
+    const dy = py - oy
+    const d = Math.hypot(dx, dy)
+    if (d > radius) return false
+    if (d < 0.01) return true
+    const ang = Math.acos(Math.min(1, Math.max(-1, (dx * dirX + dy * dirY) / d)))
+    return ang <= halfAng
+  }
+
+  private pushFireZone(opts: {
+    x: number
+    y: number
+    radius: number
+    left: number
+    tickDamage: number
+    tickInterval: number
+    kind: 'w' | 'spread'
+  }) {
+    this.heroFireZones.push({
+      id: this.nextFireZoneId++,
+      x: opts.x,
+      y: opts.y,
+      radius: opts.radius,
+      left: opts.left,
+      tickDamage: opts.tickDamage,
+      tickInterval: opts.tickInterval,
+      tickAcc: 0,
+      windCoverAcc: 0,
+      kind: opts.kind,
+    })
+    while (this.heroFireZones.length > BM_SKILLS.w.maxZones) {
+      this.heroFireZones.shift()
+    }
+  }
+
+  private clampUnitToHeroArena(u: UnitInstance) {
+    u.x = Math.max(HERO_ARENA.xMin + 0.6, Math.min(HERO_ARENA.xMax - 0.6, u.x))
+    u.y = Math.max(-HERO_ARENA.halfDepth + 0.4, Math.min(HERO_ARENA.halfDepth - 0.4, u.y))
   }
 
   private heroHpAtRewind(): number {
@@ -1554,7 +1992,7 @@ export class GameState {
     const def = getUnitDef(hero.defId)
     hero.cooldown = Math.max(0, hero.cooldown - dt)
 
-    const inCage = this.isHeroInsideCage(hero)
+    const inCage = !this.isBusinessMan() && this.isHeroInsideCage(hero)
     if (inCage) {
       hero.animSpeedMul = HERO_SKILLS.r.insideMoveSpeedMul
     } else if (hero.animSpeedMul != null) {
@@ -1562,8 +2000,9 @@ export class GameState {
     }
 
     // 持续回血
+    const regen = this.isBusinessMan() ? BM_SKILLS.regenPerSec : HERO_SKILLS.regenPerSec
     if (hero.hp > 0 && hero.hp < hero.maxHp) {
-      hero.hp = Math.min(hero.maxHp, hero.hp + HERO_SKILLS.regenPerSec * dt)
+      hero.hp = Math.min(hero.maxHp, hero.hp + regen * dt)
     }
 
     this.sampleHeroHp(dt)
@@ -1665,20 +2104,171 @@ export class GameState {
 
   private tickHeroCooldowns(dt: number) {
     let rate = dt
-    if (this.isHeroInsideCage()) {
+    if (!this.isBusinessMan() && this.isHeroInsideCage()) {
       rate *= HERO_SKILLS.r.insideCooldownRateMul
     }
     this.heroCdQ = Math.max(0, this.heroCdQ - rate)
     this.heroCdW = Math.max(0, this.heroCdW - rate)
     this.heroCdR = Math.max(0, this.heroCdR - rate)
+    if (this.isBusinessMan()) this.tickBusinessWCharges(rate)
+  }
+
+  private tickBusinessWCharges(dt: number) {
+    const lv = this.heroSkillLevel('w')
+    if (lv <= 0) return
+    if (this.heroWCharges >= BM_SKILLS.w.maxCharges) {
+      this.heroWChargeAcc = 0
+      return
+    }
+    this.heroWChargeAcc += dt
+    const need = BM_SKILLS.w.chargeInterval[lv - 1]
+    while (this.heroWChargeAcc >= need && this.heroWCharges < BM_SKILLS.w.maxCharges) {
+      this.heroWChargeAcc -= need
+      this.heroWCharges += 1
+    }
+  }
+
+  /** 商人：风区 / 火区 / 浴火 */
+  private tickBusinessField(dt: number, events: CombatEvent[]) {
+    if (!this.isBusinessMan()) return
+    const hero = this.heroUnit
+    const wind = this.heroWindZone
+    if (wind) {
+      wind.left -= dt
+      if (wind.left <= 0) {
+        this.heroWindZone = null
+        this.heroWindPrevPos = null
+      } else {
+        // 风区跟随英雄直到结束
+        if (hero && hero.hp > 0) {
+          if (this.heroWindPrevPos) {
+            const mdx = hero.x - this.heroWindPrevPos.x
+            const mdy = hero.y - this.heroWindPrevPos.y
+            const mlen = Math.hypot(mdx, mdy)
+            if (mlen > 0.02) {
+              this.heroWindMoveDir.x = mdx / mlen
+              this.heroWindMoveDir.y = mdy / mlen
+            } else {
+              const fdx = hero.faceDx ?? 0
+              const fdy = hero.faceDz ?? 0
+              if (Math.hypot(fdx, fdy) > 0.05) {
+                this.heroWindMoveDir.x = fdx
+                this.heroWindMoveDir.y = fdy
+              }
+            }
+          }
+          wind.x = hero.x
+          wind.y = hero.y
+          this.heroWindPrevPos = { x: hero.x, y: hero.y }
+        }
+        for (const e of this.enemyUnits) {
+          if (e.hp <= 0) continue
+          if (Math.hypot(e.x - wind.x, e.y - wind.y) <= wind.radius) {
+            e.slowMul = Math.min(e.slowMul ?? 1, wind.slowMul)
+            e.slowLeft = Math.max(e.slowLeft ?? 0, 0.15)
+          }
+        }
+      }
+    }
+
+    const spreads: HeroFireZone[] = []
+    for (let i = this.heroFireZones.length - 1; i >= 0; i--) {
+      const z = this.heroFireZones[i]
+      z.left -= dt
+      if (z.left <= 0) {
+        this.heroFireZones.splice(i, 1)
+        continue
+      }
+      z.tickAcc += dt
+      while (z.tickAcc >= z.tickInterval) {
+        z.tickAcc -= z.tickInterval
+        for (const e of this.enemyUnits) {
+          if (e.hp <= 0) continue
+          if (Math.hypot(e.x - z.x, e.y - z.y) <= z.radius) {
+            this.applyDamageToTarget(e, z.tickDamage, false, events, {
+              attacker: hero ?? undefined,
+            })
+          }
+        }
+      }
+      const w = this.heroWindZone
+      const covered = w != null && Math.hypot(z.x - w.x, z.y - w.y) <= w.radius
+      if (covered) {
+        z.windCoverAcc += dt
+        if (z.windCoverAcc >= BM_SKILLS.spreadFire.windCoverNeed) {
+          z.windCoverAcc = 0
+          const step = BM_SKILLS.spreadFire.step
+          const sx = z.x + this.heroWindMoveDir.x * step
+          const sy = z.y + this.heroWindMoveDir.y * step
+          spreads.push({
+            id: this.nextFireZoneId++,
+            x: sx,
+            y: sy,
+            radius: BM_SKILLS.spreadFire.radius,
+            left: BM_SKILLS.spreadFire.duration,
+            tickDamage: BM_SKILLS.spreadFire.tickDamage,
+            tickInterval: BM_SKILLS.spreadFire.tickInterval,
+            tickAcc: 0,
+            windCoverAcc: 0,
+            kind: 'spread',
+          })
+          events.push({
+            type: 'skill',
+            skillId: 'hero_bm_spread',
+            x: sx,
+            y: sy,
+            team: 'player',
+            color: BM_SKILLS.colorSoft,
+          })
+        }
+      } else {
+        z.windCoverAcc = 0
+      }
+    }
+    for (const s of spreads) this.heroFireZones.push(s)
+    while (this.heroFireZones.length > BM_SKILLS.w.maxZones) this.heroFireZones.shift()
+
+    if (hero && hero.hp > 0) {
+      const eLv = this.heroSkillLevel('e')
+      if (eLv > 0) {
+        const onFire = this.heroFireZones.some(
+          (z) => Math.hypot(hero.x - z.x, hero.y - z.y) <= z.radius,
+        )
+        if (onFire) {
+          this.heroEHealAcc += dt
+          const iv = BM_SKILLS.e.tickInterval
+          while (this.heroEHealAcc >= iv) {
+            this.heroEHealAcc -= iv
+            const heal = BM_SKILLS.e.healPerTick[eLv - 1]
+            if (hero.hp < hero.maxHp) {
+              hero.hp = Math.min(hero.maxHp, hero.hp + heal)
+              events.push({
+                type: 'heal',
+                x: hero.x,
+                y: hero.y,
+                team: 'player',
+                color: BM_SKILLS.colorSoft,
+                amount: heal,
+              })
+            }
+          }
+        } else {
+          this.heroEHealAcc = 0
+        }
+      }
+    }
   }
 
   /** 英雄模式：清除场上技能残留（罩体 / 异常状态 / 弹道等） */
   clearHeroFieldEffects() {
     this.heroCage = null
     this.heroAimingR = false
+    this.heroAimingW = false
     this.heroAttackPending = false
     this.heroDash = null
+    this.heroFireZones = []
+    this.heroWindZone = null
+    this.heroWindPrevPos = null
     this.pendingShots = []
     const all = [...this.playerUnits, ...this.enemyUnits]
     if (this.crystal) all.push(this.crystal)
@@ -1718,6 +2308,7 @@ export class GameState {
     if (this.playMode === 'hero') {
       this.tickHeroCooldowns(dt)
       this.tickHeroCage(dt)
+      this.tickBusinessField(dt, events)
       this.tickHeroRevive(dt)
     }
 
@@ -1811,6 +2402,8 @@ export class GameState {
     delete hero.slowMul
     delete hero.burn
     delete hero.poison
+    // 保留 buff 属性（atk/maxHp/attackAnimMul）
+    hero.attackAnimMul = this.heroAttackSpeedMul()
     this.heroHpHistory = [hero.hp]
     this.message = '英雄已复活！'
   }
@@ -2152,9 +2745,15 @@ export class GameState {
   }
 
   private attackIntervalFor(unit: UnitInstance, def: UnitDef): number {
-    if (!unit.enraged || !hasSkill(unit.skills, 'enrage')) return def.attackInterval
-    const { intervalMul } = enrageStats(wavePower(this.wave))
-    return def.attackInterval * intervalMul
+    let interval = def.attackInterval
+    if (unit.enraged && hasSkill(unit.skills, 'enrage')) {
+      const { intervalMul } = enrageStats(wavePower(this.wave))
+      interval *= intervalMul
+    }
+    if (this.playMode === 'hero' && unit.uid === this.heroUid) {
+      interval /= this.heroAttackSpeedMul()
+    }
+    return interval
   }
 
   private cancelAttackSwing(unit: UnitInstance) {
@@ -2584,6 +3183,8 @@ export class GameState {
 
   private projectileStyleFor(def: UnitDef): ProjectileStyle | null {
     switch (def.id) {
+      case 'business_man':
+        return 'flame'
       case 'archer':
         return 'arrow'
       case 'shooter':
@@ -2598,6 +3199,7 @@ export class GameState {
       case 'brute':
       case 'boss':
       case 'shield':
+      case 'astronaut':
         return null
       default:
         if (def.role === 'ranged' || def.role === 'mage') return 'bolt'
@@ -2714,16 +3316,19 @@ export class GameState {
         y: target.y,
         team: target.team,
         color: 0x67e8f9,
+        amount: absorb,
+        floatText: '护盾',
       })
       if (target.shieldHp <= 0) delete target.shieldHp
       if (damage <= 0) return
     }
 
-    // 英雄被动闪避（E 未学则 0）
+    // 英雄被动闪避（宇航员 E；商人无闪避）
     if (
       this.playMode === 'hero' &&
       target.uid === this.heroUid &&
-      damage > 0
+      damage > 0 &&
+      !this.isBusinessMan()
     ) {
       const eLv = this.heroSkillLevel('e')
       const dodge = eLv > 0 ? HERO_SKILLS.e.dodgeChance[eLv - 1] : 0
@@ -2734,6 +3339,7 @@ export class GameState {
           y: target.y,
           team: target.team,
           color: HERO_SKILLS.colorSoft,
+          floatText: '闪避',
         })
         events.push({
           type: 'skill',
@@ -2754,6 +3360,7 @@ export class GameState {
         y: target.y,
         team: target.team,
         color: targetColor,
+        floatText: '格挡',
       })
     }
 
@@ -2765,6 +3372,7 @@ export class GameState {
       y: target.y,
       team: target.team,
       color: targetColor,
+      amount: damage,
     })
     if (before > 0 && target.hp <= 0) {
       events.push({
@@ -3498,10 +4106,17 @@ export class GameState {
     this.heroCdW = 0
     this.heroCdR = 0
     this.heroSkillLv = { q: 0, w: 0, e: 0, r: 0 }
+    this.heroBuffLv = { atk: 0, hp: 0, atkSpeed: 0 }
     this.heroAimingR = false
+    this.heroAimingW = false
     this.heroAttackPending = false
     this.heroCage = null
     this.heroDash = null
+    this.heroFireZones = []
+    this.heroWindZone = null
+    this.heroWCharges = 0
+    this.heroWChargeAcc = 0
+    this.heroEHealAcc = 0
     this.heroReviveLeft = null
     this.enemyCrystal = null
     this.heroHpHistory = []

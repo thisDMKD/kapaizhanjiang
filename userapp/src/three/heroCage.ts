@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { HERO_SKILLS } from '../data/gameData'
+import { BM_SKILLS, HERO_SKILLS } from '../data/gameData'
 
 /**
  * 魔兽风魔法力场罩：
@@ -567,6 +567,52 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
   }
 }
 
+/** 扇形 Shape（本地 +Y 为朝前；mesh 用 Rx(+π/2) 铺到地面后朝 +Z） */
+export function createFanShapeGeometry(
+  radius: number,
+  angleDeg: number,
+  segments = 48,
+): THREE.ShapeGeometry {
+  const half = ((angleDeg * Math.PI) / 180) / 2
+  const shape = new THREE.Shape()
+  shape.moveTo(0, 0)
+  for (let i = 0; i <= segments; i++) {
+    const a = -half + (2 * half * i) / segments
+    shape.lineTo(Math.sin(a) * radius, Math.cos(a) * radius)
+  }
+  shape.closePath()
+  return new THREE.ShapeGeometry(shape)
+}
+
+/** 扇形环带（内外半径之间） */
+export function createFanRingGeometry(
+  innerR: number,
+  outerR: number,
+  angleDeg: number,
+  segments = 48,
+): THREE.ShapeGeometry {
+  const half = ((angleDeg * Math.PI) / 180) / 2
+  const shape = new THREE.Shape()
+  for (let i = 0; i <= segments; i++) {
+    const a = -half + (2 * half * i) / segments
+    const x = Math.sin(a) * outerR
+    const y = Math.cos(a) * outerR
+    if (i === 0) shape.moveTo(x, y)
+    else shape.lineTo(x, y)
+  }
+  for (let i = segments; i >= 0; i--) {
+    const a = -half + (2 * half * i) / segments
+    shape.lineTo(Math.sin(a) * innerR, Math.cos(a) * innerR)
+  }
+  shape.closePath()
+  return new THREE.ShapeGeometry(shape)
+}
+
+function layFanFlat(mesh: THREE.Object3D, y: number) {
+  mesh.rotation.x = Math.PI / 2
+  mesh.position.y = y
+}
+
 /** R 技能瞄准指示圆（青色魔法环） */
 export function createHeroAimRing(radius: number = HERO_SKILLS.r.radius): THREE.Group {
   const g = new THREE.Group()
@@ -615,6 +661,75 @@ export function createHeroAimRing(radius: number = HERO_SKILLS.r.radius): THREE.
   )
   fill.rotation.x = -Math.PI / 2
   fill.position.y = 0.05
+
+  g.add(fill, mid, outer)
+  return g
+}
+
+/** 商人 R：扇形瞄准指示（根部在英雄脚下，朝向准星） */
+export function createHeroFanAim(
+  radius: number = BM_SKILLS.r.radius,
+  angleDeg: number = BM_SKILLS.r.angleDeg,
+): THREE.Group {
+  const g = new THREE.Group()
+  g.name = 'heroFanAim'
+  g.visible = false
+
+  const fill = new THREE.Mesh(
+    createFanShapeGeometry(radius * 0.98, angleDeg),
+    new THREE.MeshBasicMaterial({
+      color: 0xb45309,
+      transparent: true,
+      opacity: 0.18,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  )
+  layFanFlat(fill, 0.05)
+
+  const mid = new THREE.Mesh(
+    createFanRingGeometry(radius * 0.72, radius * 0.78, angleDeg),
+    new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.45,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  )
+  layFanFlat(mid, 0.06)
+
+  const outer = new THREE.Mesh(
+    createFanRingGeometry(radius * 0.92, radius, angleDeg),
+    new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.75,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  )
+  layFanFlat(outer, 0.07)
+
+  // 两侧射线边
+  const half = ((angleDeg * Math.PI) / 180) / 2
+  const edgeMat = new THREE.LineBasicMaterial({
+    color: 0xfed7aa,
+    transparent: true,
+    opacity: 0.85,
+    depthWrite: false,
+  })
+  for (const sign of [-1, 1] as const) {
+    const a = sign * half
+    const pts = [
+      new THREE.Vector3(0, 0.08, 0),
+      new THREE.Vector3(Math.sin(a) * radius, 0.08, Math.cos(a) * radius),
+    ]
+    g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), edgeMat))
+  }
 
   g.add(fill, mid, outer)
   return g

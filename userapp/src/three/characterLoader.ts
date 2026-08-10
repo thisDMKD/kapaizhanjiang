@@ -239,7 +239,13 @@ export async function loadCharacterInstance(
     isCurrentPlaying: () => {
       if (!current) return false
       const a = actions.get(current)
-      return !!a && a.isRunning()
+      if (!a || !a.enabled || a.paused) return false
+      // LoopOnce + clamp：播完后姿势定格，但不应再视为「播放中」
+      if (a.loop === THREE.LoopOnce && a.clampWhenFinished) {
+        const d = a.getClip().duration
+        if (d > 0 && a.time >= d - 0.02) return false
+      }
+      return a.isRunning()
     },
     setTimeScale: (scale: number) => {
       if (!current) return

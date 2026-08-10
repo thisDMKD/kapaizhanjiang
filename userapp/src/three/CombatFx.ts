@@ -2,7 +2,8 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import type { ProjectileStyle } from '../core/GameState'
 import { projectileFlightDuration } from '../core/projectileFlight'
-import { HERO_SKILLS } from '../data/gameData'
+import { BM_SKILLS, HERO_SKILLS } from '../data/gameData'
+import { createFanRingGeometry, createFanShapeGeometry } from './heroCage'
 
 const bulletLoader = new GLTFLoader()
 const BULLET_URL = './fps/762x39mm.glb'
@@ -393,6 +394,39 @@ export class CombatFx {
       this.spawnHeroDodge(x, z, color)
       return
     }
+    if (skillId === 'hero_bm_q') {
+      this.spawnHeroSlowPulse(x, z, color, 5.0)
+      return
+    }
+    if (skillId === 'hero_bm_w' || skillId === 'hero_bm_spread' || skillId === 'hero_bm_windfire') {
+      this.spawnHeroSlowPulse(x, z, color, skillId === 'hero_bm_windfire' ? 2.5 : 2.2)
+      const flash = new THREE.Mesh(
+        new THREE.SphereGeometry(0.35, 10, 8),
+        new THREE.MeshBasicMaterial({
+          color: 0xfed7aa,
+          transparent: true,
+          opacity: 0.85,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      flash.position.set(x, 0.7, z)
+      this.scene.add(flash)
+      this.flashes.push({ mesh: flash, life: 0.22, maxLife: 0.22 })
+      return
+    }
+    if (skillId === 'hero_bm_r') {
+      if (fromX != null && fromZ != null && toX != null && toZ != null) {
+        let dx = toX - fromX
+        let dz = toZ - fromZ
+        const len = Math.hypot(dx, dz) || 1
+        dx /= len
+        dz /= len
+        this.spawnHeroFanBurst(fromX, fromZ, dx, dz, BM_SKILLS.r.radius, BM_SKILLS.r.angleDeg, color)
+        this.spawnSlash(fromX, fromZ, toX, toZ, color)
+      }
+      return
+    }
 
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(0.25, 0.55, 28),
@@ -502,6 +536,62 @@ export class CombatFx {
       dome.position.set(x, 0.7, z)
       this.scene.add(dome)
       this.flashes.push({ mesh: dome, life: 0.45, maxLife: 0.45 })
+    }
+  }
+
+  /** 商人 R：扇形爆发（根部在施法者脚下） */
+  spawnHeroFanBurst(
+    ox: number,
+    oz: number,
+    dirX: number,
+    dirZ: number,
+    radius: number,
+    angleDeg: number,
+    color: number,
+  ) {
+    const yaw = Math.atan2(dirX, dirZ)
+    const layers = [
+      { geo: createFanShapeGeometry(radius * 0.98, angleDeg), opacity: 0.42, life: 0.45, y: 0.06, endScale: 1.02 },
+      {
+        geo: createFanRingGeometry(radius * 0.7, radius * 0.82, angleDeg),
+        opacity: 0.7,
+        life: 0.55,
+        y: 0.075,
+        endScale: 1.08,
+      },
+      {
+        geo: createFanRingGeometry(radius * 0.9, radius, angleDeg),
+        opacity: 0.9,
+        life: 0.4,
+        y: 0.09,
+        endScale: 1.12,
+      },
+    ]
+    for (const layer of layers) {
+      const mesh = new THREE.Mesh(
+        layer.geo,
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: layer.opacity,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      // 先绕 Y 对准方向，再 Rx 铺到地面（与瞄准扇一致）
+      mesh.rotation.order = 'YXZ'
+      mesh.rotation.set(Math.PI / 2, yaw, 0)
+      mesh.position.set(ox, layer.y, oz)
+      mesh.scale.setScalar(0.15)
+      this.scene.add(mesh)
+      this.pulses.push({
+        mesh,
+        life: layer.life,
+        maxLife: layer.life,
+        startScale: 0.15,
+        endScale: layer.endScale,
+      })
     }
   }
 

@@ -1116,6 +1116,19 @@ body,
     inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
+/* 英雄增益商店：隐藏兵种 Tab / 数量 / 3D 预览 */
+.shop-hero-buff .shop-tabs {
+  display: none;
+}
+
+.shop-hero-buff .qty-control {
+  display: none;
+}
+
+.shop-hero-buff .shop-preview-wrap {
+  display: none;
+}
+
 .shop-head {
   display: flex;
   align-items: flex-start;
@@ -2163,6 +2176,53 @@ body.card-dragging * {
   transform: translate(-50%, -100%);
   white-space: nowrap;
   position: relative;
+}
+
+/* CSS2D 伤害 / 状态飘字 */
+.dmg-float {
+  pointer-events: none;
+  user-select: none;
+  font-family: 'Segoe UI', 'DIN Alternate', 'Arial Black', sans-serif;
+  font-weight: 800;
+  font-size: 1.15rem;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+  text-shadow:
+    0 1px 0 rgba(0, 0, 0, 0.85),
+    0 0 8px rgba(0, 0, 0, 0.55);
+  will-change: transform, opacity;
+}
+
+.dmg-float--damage {
+  color: #fecaca;
+  font-size: 1.2rem;
+}
+
+.dmg-float--heal {
+  color: #86efac;
+  font-size: 1.05rem;
+}
+
+.dmg-float--block {
+  color: #fde68a;
+  font-size: 0.95rem;
+}
+
+.dmg-float--shield {
+  color: #7dd3fc;
+  font-size: 0.95rem;
+}
+
+.dmg-float--dodge {
+  color: #67e8f9;
+  font-size: 1rem;
+  letter-spacing: 0.08em;
+}
+
+.dmg-float--kill {
+  color: #fdba74;
+  font-size: 1.35rem;
 }
 
 .unit-label .lock-frame {

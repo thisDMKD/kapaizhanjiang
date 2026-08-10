@@ -24,6 +24,8 @@ export interface UnitView {
   moving: boolean
   /** 英雄连招序号：左右踢/拳轮换 */
   attackCombo: number
+  /** 一次性技能动作（如 R Interact）锁到该时间戳（performance.now） */
+  skillAnimUntil?: number
   /** 正在播放死亡 / 沉没，待移除 */
   dying: boolean
   deathElapsed: number
@@ -252,6 +254,13 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
         cur.includes('attack')
       if (cur.includes('death')) {
         // 死亡由技能接管，不切 Run/Idle
+      } else if (view.skillAnimUntil != null && performance.now() < view.skillAnimUntil) {
+        // R 等技能一次性动作锁定期
+      } else if (view.skillAnimUntil != null) {
+        // 锁定期结束：强制离开技能定格姿势
+        view.skillAnimUntil = undefined
+        if (moving) playRun(0.12)
+        else view.character.play('Idle_Gun', 0.12)
       } else if (cur.includes('roll') && view.character.isCurrentPlaying()) {
         // 翻滚进行中
       } else if (cur.includes('roll')) {
@@ -339,15 +348,22 @@ export function setUnitLockVisual(view: UnitView, locked: boolean, time = 0, enr
 const HERO_MELEE_COMBO = ['kick_left', 'kick_right', 'punch_left', 'punch_right'] as const
 
 /** 攻击时按兵种播对应动作 */
-export function triggerUnitAttackAnim(view: UnitView) {
+export function triggerUnitAttackAnim(
+  view: UnitView,
+  opts?: { timeScale?: number },
+) {
   if (view.isTurret || !view.character || !view.root.visible || view.dying) return
   let clip = 'attack'
   try {
     const def = getUnitDef(view.defId)
     if (def.kind === 'hero') {
-      const i = view.attackCombo % HERO_MELEE_COMBO.length
-      clip = HERO_MELEE_COMBO[i]
-      view.attackCombo = i + 1
+      if (def.id === 'business_man') {
+        clip = 'gun_shoot'
+      } else {
+        const i = view.attackCombo % HERO_MELEE_COMBO.length
+        clip = HERO_MELEE_COMBO[i]
+        view.attackCombo = i + 1
+      }
     } else if (def.role === 'melee' || def.role === 'tank') {
       clip = 'sword'
     } else if (def.role === 'healer') {
@@ -356,8 +372,10 @@ export function triggerUnitAttackAnim(view: UnitView) {
   } catch {
     /* ignore */
   }
-  const dur = view.character.play(clip, 0.05, { once: true, force: true })
-  const ms = Math.max(320, Math.min(1400, (dur || 0.6) * 1000 * 0.95))
+  const timeScale = Math.max(0.5, opts?.timeScale ?? 1)
+  view.skillAnimUntil = undefined
+  const dur = view.character.play(clip, 0.05, { once: true, force: true, timeScale })
+  const ms = Math.max(220, Math.min(1400, (dur || 0.6) * 1000 * 0.95))
   window.setTimeout(() => {
     if (!view.character || !view.root.visible || view.dying) return
     const cur = view.character.current?.toLowerCase() ?? ''
