@@ -5,6 +5,7 @@ import { getUnitDef, isTurretDef, starLabel } from '../data/gameData'
 import { createUnitRoot, unitModelScale } from './unitFactory'
 import type { CharacterHandle } from './characterLoader'
 import type { TurretHandle } from './turretLoader'
+import { getGraphicsSettings } from './graphicsQuality'
 
 export interface UnitView {
   uid: string
@@ -12,12 +13,14 @@ export interface UnitView {
   root: THREE.Group
   label: CSS2DObject
   hpFill: HTMLDivElement
+  nameEl: HTMLDivElement | null
   bobPhase: number
   hasCharacterModel: boolean
   isTurret: boolean
   character?: CharacterHandle | null
   turret?: TurretHandle | null
   yawPivot?: THREE.Object3D | null
+  groundRing?: THREE.Mesh | null
   lastX: number
   lastZ: number
   lastAnimTime: number
@@ -32,6 +35,9 @@ export interface UnitView {
   deathDuration: number
   /** 死亡开始时的地面高度（用于无模型沉没） */
   deathBaseY: number
+  /** 上次写入的血条比例，避免每帧写 DOM */
+  lastHpRatio: number
+  lastHpEnraged: boolean
 }
 
 function aimYaw(unit: UnitInstance): number {
@@ -84,6 +90,8 @@ export function createUnitView(unit: UnitInstance): UnitView {
     <div class="hp-bar"><div class="hp-fill"></div></div>
   `
   const hpFill = wrap.querySelector('.hp-fill') as HTMLDivElement
+  const nameEl = wrap.querySelector('.unit-name') as HTMLDivElement
+  if (getGraphicsSettings().hideUnitNames) nameEl.style.display = 'none'
   const label = new CSS2DObject(wrap)
   const labelH = turret ? 1.05 * scale : hasCharacterModel ? 1.45 * scale : 1.1 * scale
   label.position.set(0, labelH, 0)
@@ -95,12 +103,14 @@ export function createUnitView(unit: UnitInstance): UnitView {
     root,
     label,
     hpFill,
+    nameEl,
     bobPhase: Math.random() * Math.PI * 2,
     hasCharacterModel,
     isTurret: turret,
     character: null,
     turret: null,
     yawPivot: null,
+    groundRing: root.getObjectByName('groundRing') as THREE.Mesh | null,
     lastX: unit.x,
     lastZ: unit.y,
     lastAnimTime: 0,
@@ -110,6 +120,8 @@ export function createUnitView(unit: UnitInstance): UnitView {
     deathElapsed: 0,
     deathDuration: 1.2,
     deathBaseY: 0,
+    lastHpRatio: -1,
+    lastHpEnraged: false,
   }
 
   if (whenTurret) {
@@ -302,14 +314,16 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
   view.lastAnimTime = time
 
   const ratio = Math.max(0, unit.hp / unit.maxHp)
-  view.hpFill.style.width = `${ratio * 100}%`
-  view.hpFill.style.background = unit.enraged
-    ? '#f97316'
-    : ratio > 0.35
-      ? '#22c55e'
-      : '#ef4444'
+  const enraged = !!unit.enraged
+  if (Math.abs(ratio - view.lastHpRatio) > 0.004 || enraged !== view.lastHpEnraged) {
+    view.lastHpRatio = ratio
+    view.lastHpEnraged = enraged
+    view.hpFill.style.width = `${ratio * 100}%`
+    view.hpFill.style.background = enraged ? '#f97316' : ratio > 0.35 ? '#22c55e' : '#ef4444'
+  }
 
-  const ring = view.root.getObjectByName('groundRing') as THREE.Mesh | undefined
+  const ring = view.groundRing ?? (view.root.getObjectByName('groundRing') as THREE.Mesh | undefined)
+  if (ring && !view.groundRing) view.groundRing = ring
   if (ring?.material && 'color' in ring.material) {
     const mat = ring.material as THREE.MeshBasicMaterial
     if (unit.enraged) {
@@ -322,7 +336,8 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
 /** 英雄右键锁定：头顶框 + 脚底环高亮（优先于激怒着色） */
 export function setUnitLockVisual(view: UnitView, locked: boolean, time = 0, enraged = false) {
   view.label.element.classList.toggle('is-locked', locked)
-  const ring = view.root.getObjectByName('groundRing') as THREE.Mesh | undefined
+  const ring = view.groundRing ?? (view.root.getObjectByName('groundRing') as THREE.Mesh | undefined)
+  if (ring && !view.groundRing) view.groundRing = ring
   if (!ring?.material || !('color' in ring.material)) return
   const mat = ring.material as THREE.MeshBasicMaterial
   if (locked) {
@@ -342,6 +357,12 @@ export function setUnitLockVisual(view: UnitView, locked: boolean, time = 0, enr
   } catch {
     /* ignore */
   }
+}
+
+/** 画质切换后同步单位名显隐 */
+export function applyUnitLabelQuality(view: UnitView, hideNames: boolean) {
+  if (!view.nameEl) return
+  view.nameEl.style.display = hideNames ? 'none' : ''
 }
 
 /** 英雄近战连招：左右踢 / 左右拳轮换 */

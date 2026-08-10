@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js'
+import { getGraphicsSettings } from './graphicsQuality'
 
 const loader = new GLTFLoader()
 
@@ -90,7 +91,8 @@ async function getProto(file: string, targetHeight: number): Promise<CharacterPr
       const template = gltf.scene
       template.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
-          obj.castShadow = true
+          const cast = getGraphicsSettings().unitCastShadow
+          obj.castShadow = cast
           obj.receiveShadow = true
           // 去掉模型自带的贴地阴影圆盘 / 透明贴花，避免叠在我方光环上
           if (isFootDecal(obj)) {
@@ -261,4 +263,18 @@ export async function loadCharacterInstance(
   // 默认待机（枪兵 Idle_Gun，敌军 Idle / Flying_Idle）
   play('Idle_Gun', 0)
   return handle
+}
+
+/** 画质切换后同步已缓存模板的投影开关 */
+export function applyCharacterShadowSettings(cast: boolean) {
+  for (const proto of cache.values()) {
+    proto.template.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return
+      if (isFootDecal(obj)) {
+        obj.castShadow = false
+        return
+      }
+      obj.castShadow = cast
+    })
+  }
 }

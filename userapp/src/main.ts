@@ -1,5 +1,9 @@
 import { GameApp } from './three/GameApp'
 import { preloadAllGameAssets } from './three/bootPreload'
+import { initGraphicsQuality } from './three/graphicsQuality'
+
+// 须在 GameApp / ShopPreview 构造前初始化画质
+initGraphicsQuality()
 
 const root = document.getElementById('game')
 if (!root) throw new Error('#game not found')

@@ -48,23 +48,54 @@ import {
   beginUnitDeath,
   tickUnitDeath,
   setUnitLockVisual,
+  applyUnitLabelQuality,
   type UnitView,
 } from './UnitView'
 import { FpsController } from './FpsController'
 import { createHeroAimRing, createHeroFanAim, createHeroCageMesh, type HeroCageHandle } from './heroCage'
 import { createHeroLockOnMarker, type HeroLockOnHandle } from './heroLockOn'
 import { unitCollisionRadius } from '../core/unitCollision'
+import {
+  initGraphicsQuality,
+  setGraphicsPreference,
+  getGraphicsSettings,
+  getGraphicsPreference,
+  graphicsPixelRatio,
+  GRAPHICS_TIER_LABEL,
+  type GraphicsPreference,
+  type GraphicsSettings,
+} from './graphicsQuality'
+import { applyCharacterShadowSettings } from './characterLoader'
+import { applyTurretShadowSettings } from './turretLoader'
 
 const CAM_DEFAULT_POS = new THREE.Vector3(0, 11, 14)
 const CAM_DEFAULT_LOOK = new THREE.Vector3(0, 0, 0)
 const CAM_DEFAULT_UP = new THREE.Vector3(0, 1, 0)
 
-function crystalCameraPose() {
+/**
+ * 水晶防守镜头：保持「身后俯看」方位，按当前宽高比反算距离，
+ * 避免窄屏裁切六边形场地、宽屏构图过近。
+ */
+function crystalCameraPose(aspect: number, fovDeg: number) {
   const { originX, originZ, radius } = CRYSTAL_ZONE
-  // 从更后方俯看水晶，棋盘在远端（-Z）
+  const look = new THREE.Vector3(originX, 0.4, originZ - radius * 0.15)
+  // 设计参考位（约 16:9）：身后抬高俯看，棋盘在远端（-Z）
+  const designPos = new THREE.Vector3(originX, 14, originZ + radius * 1.05)
+  const offset = designPos.clone().sub(look)
+  const designDist = offset.length()
+
+  const vHalf = THREE.MathUtils.degToRad(fovDeg) * 0.5
+  const safeAspect = Math.max(aspect, 0.35)
+  const hHalf = Math.atan(Math.tan(vHalf) * safeAspect)
+  // 取更窄的一侧做 contain，留一点边距
+  const coverHalf = Math.min(vHalf, hHalf)
+  const fitR = radius * 1.28
+  const needDist = fitR / Math.max(Math.sin(coverHalf), 1e-4)
+  const dist = Math.max(designDist, needDist)
+
   return {
-    pos: new THREE.Vector3(originX, 14, originZ + radius * 1.05),
-    look: new THREE.Vector3(originX, 0.4, originZ - radius * 0.15),
+    pos: look.clone().add(offset.normalize().multiplyScalar(dist)),
+    look,
     up: CAM_DEFAULT_UP.clone(),
   }
 }
@@ -187,6 +218,15 @@ export class GameApp {
   private fpsMode = false
   private buildGhost: THREE.Mesh | null = null
   private savedOrbitTarget = new THREE.Vector3()
+  /** 世界光：运行时按画质开关辅光 / 阴影 */
+  private keyLight: THREE.DirectionalLight | null = null
+  private fillLight: THREE.DirectionalLight | null = null
+  private boardFillLight: THREE.DirectionalLight | null = null
+  private rimLight: THREE.DirectionalLight | null = null
+  private hemiLight: THREE.HemisphereLight | null = null
+  private ambientLight: THREE.AmbientLight | null = null
+  private graphicsInitAntialias = true
+  private heroSkillBarSig = ''
 
   private el = {
     gold: document.getElementById('hud-gold')!,
@@ -256,6 +296,8 @@ export class GameApp {
     btnHeroPickBack: document.getElementById('btn-hero-pick-back')!,
     heroSkillBar: document.getElementById('hero-skill-bar')!,
     btnHowToPlay: document.getElementById('btn-how-to-play')!,
+    gfxQuality: document.getElementById('gfx-quality') as HTMLSelectElement,
+    gfxHint: document.getElementById('gfx-hint')!,
     howtoModal: document.getElementById('howto-modal')!,
     howtoBackdrop: document.getElementById('howto-backdrop')!,
     btnHowtoClose: document.getElementById('btn-howto-close')!,
@@ -284,20 +326,27 @@ export class GameApp {
     const w = container.clientWidth
     const h = container.clientHeight
 
-    this.camera = new THREE.PerspectiveCamera(45, w / h, 0.1, 100)
+    const gfx = initGraphicsQuality()
+    this.graphicsInitAntialias = gfx.antialias
+
+    this.camera = new THREE.PerspectiveCamera(45, w / h, 0.1, 160)
     this.camera.position.set(0, 11, 14)
     // 必须加入场景，否则挂在相机下的 FPS viewmodel 不会被渲染
     this.scene.add(this.camera)
     // layer1：仅 FPS 枪模及其专用灯光，避免枪灯跟着镜头照亮棋盘
     this.camera.layers.enable(1)
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true })
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: gfx.antialias,
+      powerPreference: gfx.tier === 'low' ? 'low-power' : 'high-performance',
+    })
+    this.renderer.setPixelRatio(graphicsPixelRatio(gfx))
     this.renderer.setSize(w, h)
-    this.renderer.shadowMap.enabled = true
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.2
+    this.renderer.shadowMap.enabled = gfx.shadows
+    this.renderer.shadowMap.type = gfx.softShadows
+      ? THREE.PCFSoftShadowMap
+      : THREE.BasicShadowMap
+    this.applyToneMapping(gfx)
     this.renderer.setClearColor(0x0c1830)
     container.appendChild(this.renderer.domElement)
 
@@ -386,6 +435,13 @@ export class GameApp {
     this.el.btnHowtoClose.addEventListener('click', () => this.closeHowToPlay())
     this.el.btnHowtoOk.addEventListener('click', () => this.closeHowToPlay())
     this.el.howtoBackdrop.addEventListener('click', () => this.closeHowToPlay())
+    this.el.gfxQuality?.addEventListener('change', () => {
+      const v = this.el.gfxQuality.value as GraphicsPreference
+      if (v === 'auto' || v === 'low' || v === 'medium' || v === 'high') {
+        this.applyGraphicsPreference(v)
+      }
+    })
+    this.syncGraphicsUi()
     this.el.btnFpsExit.classList.add('hidden')
     this.el.btnFpsExit.style.display = 'none'
     this.el.btnFpsNext.addEventListener('click', () => this.onFpsNextRound())
@@ -1042,7 +1098,30 @@ export class GameApp {
       (this.state.phase === 'combat' || this.state.phase === 'victory')
     this.el.heroSkillBar.classList.toggle('hidden', !show)
     this.el.heroSkillBar.setAttribute('aria-hidden', show ? 'false' : 'true')
-    if (!show) return
+    if (!show) {
+      this.heroSkillBarSig = ''
+      return
+    }
+
+    const qCd = Math.ceil(this.state.heroCdQ)
+    const wCd = Math.ceil(this.state.heroCdW)
+    const rCd = Math.ceil(this.state.heroCdR)
+    const sig = [
+      this.state.heroUnit?.defId ?? '',
+      this.state.wave,
+      this.state.gold,
+      this.state.heroSkillLevel('q'),
+      this.state.heroSkillLevel('w'),
+      this.state.heroSkillLevel('e'),
+      this.state.heroSkillLevel('r'),
+      qCd,
+      wCd,
+      rCd,
+      this.state.heroWCharges,
+      this.state.isBusinessMan() ? 1 : 0,
+    ].join('|')
+    if (sig === this.heroSkillBarSig) return
+    this.heroSkillBarSig = sig
 
     const setCd = (key: 'q' | 'w' | 'r', cd: number) => {
       const el = this.el.heroSkillBar.querySelector<HTMLElement>(`[data-cd="${key}"]`)
@@ -1274,9 +1353,9 @@ export class GameApp {
       this.crystalCameraActive = true
       this.closeShop()
       this.closeBackpack()
-      const pose = crystalCameraPose()
+      const pose = crystalCameraPose(this.camera.aspect, this.camera.fov)
       this.controls.minDistance = 5
-      this.controls.maxDistance = 32
+      this.controls.maxDistance = 48
       this.controls.enablePan = false
       this.startCameraTween(pose.pos, pose.look, pose.up, 0.9)
       return
@@ -1291,6 +1370,24 @@ export class GameApp {
     }
   }
 
+  /** 分辨率/宽高比变化时，重新 fit 水晶防守镜头 */
+  private refreshCrystalCameraFraming(animate: boolean) {
+    if (!this.crystalCameraActive || this.fpsMode) return
+    const pose = crystalCameraPose(this.camera.aspect, this.camera.fov)
+    if (animate || this.cameraAnimating) {
+      this.startCameraTween(pose.pos, pose.look, pose.up, this.cameraAnimating ? 0.45 : 0.55)
+      return
+    }
+    this.camera.position.copy(pose.pos)
+    this.camera.up.copy(pose.up)
+    this.camera.lookAt(pose.look)
+    this.camPosTarget.copy(pose.pos)
+    this.camLookTarget.copy(pose.look)
+    this.camLookLerp.copy(pose.look)
+    this.controls.target.copy(pose.look)
+    this.enableCrystalOrbit()
+  }
+
   private enableCrystalOrbit() {
     this.controls.target.copy(this.camLookTarget)
     this.controls.enabled = true
@@ -1298,7 +1395,7 @@ export class GameApp {
     this.controls.enableZoom = true
     this.controls.enablePan = false
     this.controls.minDistance = 5
-    this.controls.maxDistance = 32
+    this.controls.maxDistance = 48
     this.controls.update()
   }
 
@@ -1325,11 +1422,12 @@ export class GameApp {
     lightRig.name = 'worldLightRig'
     this.scene.add(lightRig)
 
-    lightRig.add(new THREE.AmbientLight(0xc5d4ec, 0.68))
+    this.ambientLight = new THREE.AmbientLight(0xc5d4ec, 0.68)
+    lightRig.add(this.ambientLight)
 
-    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.88)
-    hemi.position.set(0, 1, 0)
-    lightRig.add(hemi)
+    this.hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.88)
+    this.hemiLight.position.set(0, 1, 0)
+    lightRig.add(this.hemiLight)
 
     // 主光偏顶，世界坐标固定；阴影只服务单位落影
     const key = new THREE.DirectionalLight(0xfff6e8, 1.1)
@@ -1348,26 +1446,112 @@ export class GameApp {
     key.shadow.radius = 3
     lightRig.add(key)
     lightRig.add(key.target)
+    this.keyLight = key
 
     const fill = new THREE.DirectionalLight(0xb4d0ff, 0.9)
     fill.position.set(-6, 12, -5)
     fill.target.position.set(0, 0, 0)
     lightRig.add(fill)
     lightRig.add(fill.target)
+    this.fillLight = fill
 
     const boardFill = new THREE.DirectionalLight(0xffffff, 0.42)
     boardFill.position.set(0, 22, 0)
     boardFill.target.position.set(0, 0, 0)
     lightRig.add(boardFill)
     lightRig.add(boardFill.target)
+    this.boardFillLight = boardFill
 
     const rim = new THREE.DirectionalLight(0xa5f3fc, 0.28)
     rim.position.set(0, 5, -12)
     rim.target.position.set(0, 0, 0)
     lightRig.add(rim)
     lightRig.add(rim.target)
+    this.rimLight = rim
 
+    this.applyGraphicsSettings(getGraphicsSettings())
     return this.arenaDecor.flowPillars
+  }
+
+  private applyToneMapping(gfx: GraphicsSettings) {
+    if (gfx.toneMapping === 'aces') {
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    } else if (gfx.toneMapping === 'linear') {
+      this.renderer.toneMapping = THREE.LinearToneMapping
+    } else {
+      this.renderer.toneMapping = THREE.NoToneMapping
+    }
+    this.renderer.toneMappingExposure = gfx.toneMappingExposure
+  }
+
+  private applyGraphicsPreference(pref: GraphicsPreference) {
+    const gfx = setGraphicsPreference(pref)
+    this.applyGraphicsSettings(gfx)
+    this.syncGraphicsUi()
+    const aaChanged = gfx.antialias !== this.graphicsInitAntialias
+    this.showToast(
+      aaChanged
+        ? `画质：${GRAPHICS_TIER_LABEL[pref]}（抗锯齿需刷新页面后生效）`
+        : `画质：${GRAPHICS_TIER_LABEL[pref]}${pref === 'auto' ? ` → ${GRAPHICS_TIER_LABEL[gfx.tier]}` : ''}`,
+    )
+  }
+
+  private applyGraphicsSettings(gfx: GraphicsSettings) {
+    this.renderer.setPixelRatio(graphicsPixelRatio(gfx))
+    this.renderer.setSize(this.container.clientWidth, this.container.clientHeight)
+    this.renderer.shadowMap.enabled = gfx.shadows
+    this.renderer.shadowMap.type = gfx.softShadows
+      ? THREE.PCFSoftShadowMap
+      : THREE.BasicShadowMap
+    this.applyToneMapping(gfx)
+
+    if (this.keyLight) {
+      this.keyLight.castShadow = gfx.shadows
+      this.keyLight.shadow.mapSize.set(gfx.shadowMapSize, gfx.shadowMapSize)
+      this.keyLight.shadow.radius = gfx.softShadows ? 3 : 0
+      // mapSize 变更后需重建阴影贴图
+      this.keyLight.shadow.map?.dispose()
+      this.keyLight.shadow.map = null
+    }
+
+    if (this.fillLight) this.fillLight.visible = gfx.extraLights
+    if (this.boardFillLight) this.boardFillLight.visible = gfx.extraLights
+    if (this.rimLight) this.rimLight.visible = gfx.extraLights
+
+    // 低画质关掉辅光后略抬环境光，避免场景过暗
+    if (this.ambientLight) this.ambientLight.intensity = gfx.extraLights ? 0.68 : 0.92
+    if (this.hemiLight) this.hemiLight.intensity = gfx.extraLights ? 0.88 : 1.05
+    if (this.keyLight) this.keyLight.intensity = gfx.extraLights ? 1.1 : 1.25
+
+    applyCharacterShadowSettings(gfx.unitCastShadow)
+    applyTurretShadowSettings(gfx.unitCastShadow)
+    for (const view of this.unitViews.values()) {
+      view.root.traverse((obj) => {
+        if (!(obj instanceof THREE.Mesh)) return
+        // 脚底贴花等已隐藏网格不参与投影
+        obj.castShadow = gfx.unitCastShadow && obj.visible
+      })
+      applyUnitLabelQuality(view, gfx.hideUnitNames)
+    }
+
+    this.renderer.shadowMap.needsUpdate = true
+  }
+
+  private syncGraphicsUi() {
+    if (!this.el.gfxQuality) return
+    const pref = getGraphicsPreference()
+    const gfx = getGraphicsSettings()
+    this.el.gfxQuality.value = pref
+    if (this.el.gfxHint) {
+      this.el.gfxHint.textContent =
+        pref === 'auto'
+          ? `当前自动：${GRAPHICS_TIER_LABEL[gfx.tier]}`
+          : gfx.tier === 'low'
+            ? '优先流畅：关阴影、降分辨率'
+            : gfx.tier === 'medium'
+              ? '平衡画质与流畅'
+              : '全特效'
+    }
   }
 
   /** 在格子/柱子上挂隐藏流光描边，仅回合结束时点亮 */
@@ -3973,8 +4157,13 @@ export class GameApp {
     const h = this.container.clientHeight
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
+    this.renderer.setPixelRatio(graphicsPixelRatio())
     this.renderer.setSize(w, h)
     this.labelRenderer.setSize(w, h)
+    // 水晶视角依赖垂直 FOV + aspect；只改 aspect 会导致防守区被裁切或构图偏移
+    if (this.crystalCameraActive) {
+      this.refreshCrystalCameraFraming(false)
+    }
   }
 
   private animate = () => {

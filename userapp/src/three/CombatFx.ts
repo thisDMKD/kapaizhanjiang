@@ -4,6 +4,7 @@ import type { ProjectileStyle } from '../core/GameState'
 import { projectileFlightDuration } from '../core/projectileFlight'
 import { BM_SKILLS, HERO_SKILLS } from '../data/gameData'
 import { createFanRingGeometry, createFanShapeGeometry } from './heroCage'
+import { scaleFxCount } from './graphicsQuality'
 
 const bulletLoader = new GLTFLoader()
 const BULLET_URL = './fps/762x39mm.glb'
@@ -282,7 +283,8 @@ export class CombatFx {
       drag: number
     },
   ) {
-    const { count, size, life, speedMin, speedMax, upMin, upMax, drag } = opts
+    const count = scaleFxCount(opts.count)
+    const { size, life, speedMin, speedMax, upMin, upMax, drag } = opts
     const positions = new Float32Array(count * 3)
     const velocities = new Float32Array(count * 3)
     for (let i = 0; i < count; i++) {

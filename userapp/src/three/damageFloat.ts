@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js'
+import { getGraphicsSettings } from './graphicsQuality'
 
 export type DamageFloatKind = 'damage' | 'block' | 'dodge' | 'shield' | 'heal' | 'kill'
 
@@ -16,7 +17,6 @@ interface ActiveFloat {
   kind: DamageFloatKind
 }
 
-const MAX_ACTIVE = 40
 const POOL_CAP = 48
 
 function kindClass(kind: DamageFloatKind): string {
@@ -54,7 +54,8 @@ export class DamageFloatFx {
       text = String(Math.round(opts.amount))
     }
 
-    while (this.active.length >= MAX_ACTIVE) {
+    const maxActive = getGraphicsSettings().maxDamageFloats
+    while (this.active.length >= maxActive) {
       this.retire(this.active[0])
     }
 

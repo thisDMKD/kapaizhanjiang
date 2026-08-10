@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { characterModelUrl } from './characterLoader'
+import { getGraphicsSettings } from './graphicsQuality'
 
 const loader = new GLTFLoader()
 
@@ -111,7 +112,8 @@ function buildTurretTemplate(scene: THREE.Object3D, targetHeight: number): Turre
 
   template.traverse((obj) => {
     if (obj instanceof THREE.Mesh) {
-      obj.castShadow = true
+      const cast = getGraphicsSettings().unitCastShadow
+      obj.castShadow = cast
       obj.receiveShadow = true
     }
   })
@@ -162,5 +164,13 @@ export async function loadTurretInstance(
     update: () => {
       /* static prop */
     },
+  }
+}
+
+export function applyTurretShadowSettings(cast: boolean) {
+  for (const proto of cache.values()) {
+    proto.template.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) obj.castShadow = cast
+    })
   }
 }

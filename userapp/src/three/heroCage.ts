@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { BM_SKILLS, HERO_SKILLS } from '../data/gameData'
+import { getGraphicsSettings } from './graphicsQuality'
 
 /**
  * 魔兽风魔法力场罩：
@@ -449,10 +450,18 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
   root.name = 'heroCage'
 
   const heightScale = HERO_SKILLS.r.domeHeight
+  const simple = getGraphicsSettings().heroCageSimple
+  const domeSegW = simple ? 32 : 96
+  const domeSegH = simple ? 16 : 48
+  const rimSegW = simple ? 24 : 80
+  const rimSegH = simple ? 12 : 40
+  const glowSegW = simple ? 20 : 48
+  const glowSegH = simple ? 10 : 24
+  const hexDetail = simple ? 1 : 2
 
   const membraneMat = makeMembraneMaterial()
   const membrane = new THREE.Mesh(
-    new THREE.SphereGeometry(radius, 96, 48, 0, Math.PI * 2, 0, Math.PI * 0.5),
+    new THREE.SphereGeometry(radius, domeSegW, domeSegH, 0, Math.PI * 2, 0, Math.PI * 0.5),
     membraneMat,
   )
   membrane.name = 'heroCageDome'
@@ -463,7 +472,7 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
   // 球缘光波壳（略外扩）
   const rimMat = makeRimWaveMaterial()
   const rimWave = new THREE.Mesh(
-    new THREE.SphereGeometry(radius * 1.025, 80, 40, 0, Math.PI * 2, 0, Math.PI * 0.5),
+    new THREE.SphereGeometry(radius * 1.025, rimSegW, rimSegH, 0, Math.PI * 2, 0, Math.PI * 0.5),
     rimMat,
   )
   rimWave.name = 'heroCageRimWave'
@@ -471,18 +480,22 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
   rimWave.scale.set(1, heightScale, 1)
   root.add(rimWave)
 
-  // 内部柔和环境辉光（无地面镭射环）
-  const glowMat = makeInnerGlowMaterial(0x3b82f6, 0.55)
-  const glowMesh = new THREE.Mesh(
-    new THREE.SphereGeometry(radius * 0.9, 48, 24, 0, Math.PI * 2, 0, Math.PI * 0.5),
-    glowMat,
-  )
-  glowMesh.renderOrder = 3
-  glowMesh.scale.set(1, heightScale, 1)
-  root.add(glowMesh)
+  // 内部柔和环境辉光（无地面镭射环）；低画质跳过一层透明壳
+  let glowMat: ReturnType<typeof makeInnerGlowMaterial> | null = null
+  let glowMesh: THREE.Mesh | null = null
+  if (!simple) {
+    glowMat = makeInnerGlowMaterial(0x3b82f6, 0.55)
+    glowMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(radius * 0.9, glowSegW, glowSegH, 0, Math.PI * 2, 0, Math.PI * 0.5),
+      glowMat,
+    )
+    glowMesh.renderOrder = 3
+    glowMesh.scale.set(1, heightScale, 1)
+    root.add(glowMesh)
+  }
 
   // detail=2：六边形更密；边为球面短弧，Y 压扁后仍贴合椭球面
-  const hex = createGeodesicHexEdgeMesh(radius, 2, 0.028)
+  const hex = createGeodesicHexEdgeMesh(radius, hexDetail, 0.028)
   hex.mesh.scale.set(1, heightScale, 1)
   root.add(hex.mesh)
 
@@ -496,7 +509,7 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
   const opacityBase = {
     membrane: membraneMat.uniforms.uOpacity.value as number,
     rim: rimMat.uniforms.uOpacity.value as number,
-    glow: glowMat.uniforms.uOpacity.value as number,
+    glow: glowMat?.uniforms.uOpacity.value as number ?? 0,
     hex: hex.material.uniforms.uOpacity.value as number,
     fill: baseFillMat?.opacity ?? 0.12,
   }
@@ -516,7 +529,7 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
     hex.material.uniforms.uTime.value = time
     membraneMat.uniforms.uTime.value = time
     rimMat.uniforms.uTime.value = time
-    glowMat.uniforms.uTime.value = time
+    if (glowMat) glowMat.uniforms.uTime.value = time
 
     // 出现动画（无持续呼吸）
     const appear = Math.min(1, life * 3.5)
@@ -534,11 +547,11 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
     membrane.scale.set(pop, heightScale * pop, pop)
     rimWave.scale.set(pop, heightScale * pop, pop)
     hex.mesh.scale.set(pop, heightScale * pop, pop)
-    glowMesh.scale.set(pop, heightScale * pop, pop)
+    if (glowMesh) glowMesh.scale.set(pop, heightScale * pop, pop)
 
     membraneMat.uniforms.uOpacity.value = opacityBase.membrane * vis
     rimMat.uniforms.uOpacity.value = opacityBase.rim * vis
-    glowMat.uniforms.uOpacity.value = opacityBase.glow * vis
+    if (glowMat) glowMat.uniforms.uOpacity.value = opacityBase.glow * vis
     hex.material.uniforms.uOpacity.value = opacityBase.hex * vis
     if (baseFillMat) baseFillMat.opacity = opacityBase.fill * vis
 

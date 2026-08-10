@@ -4,6 +4,7 @@ import { isTurretDef } from '../data/gameData'
 import { createUnitRoot } from './unitFactory'
 import type { CharacterHandle } from './characterLoader'
 import type { TurretHandle } from './turretLoader'
+import { graphicsPixelRatio, getGraphicsSettings } from './graphicsQuality'
 
 /** 商店右侧大预览：单位几何体 / 人模 / 防御塔 */
 export class ShopPreview {
@@ -20,12 +21,14 @@ export class ShopPreview {
   private isTurret = false
 
   constructor() {
+    const gfx = getGraphicsSettings()
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: gfx.antialias,
       alpha: true,
       preserveDrawingBuffer: true,
+      powerPreference: 'low-power',
     })
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    this.renderer.setPixelRatio(graphicsPixelRatio(gfx))
     this.renderer.setClearColor(0x000000, 0)
     this.renderer.setSize(this.size, this.size, false)
 
@@ -106,7 +109,7 @@ export class ShopPreview {
 
   private syncCanvasSize() {
     if (!this.canvas) return
-    const dpr = Math.min(window.devicePixelRatio, 2)
+    const dpr = graphicsPixelRatio()
     const cssW = Math.max(this.canvas.clientWidth || 180, 120)
     const cssH = Math.max(this.canvas.clientHeight || Math.round(cssW * 0.7), 100)
     const pxW = Math.round(cssW * dpr)
