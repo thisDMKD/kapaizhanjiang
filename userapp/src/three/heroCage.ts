@@ -127,20 +127,18 @@ float comet(float t, float k) {
 void main() {
   float base = 0.5;
 
-  // 沿边多路流光
-  float t1 = fract(vProgress - uTime * 0.5 - vPhase);
-  float c1 = comet(t1, 40.0);
-  float t2 = fract(vProgress * 0.5 + uTime * 0.3 + vPhase * 1.3);
-  float c2 = comet(t2, 18.0) * 0.55;
-  float t3 = fract(vProgress - uTime * 0.16 - vPhase * 0.6);
-  float c3 = comet(t3, 12.0) * 0.3;
-  float flow = max(c1, max(c2, c3));
+  // 沿边少量流光
+  float t1 = fract(vProgress - uTime * 0.95 - vPhase);
+  float c1 = comet(t1, 36.0);
+  float t2 = fract(vProgress - uTime * 0.7 + vPhase * 0.7 + 0.5);
+  float c2 = comet(t2, 20.0) * 0.32;
+  float flow = max(c1, c2);
 
   vec3 col = uLineColor * base;
-  col += uFlowColor * flow * 2.2;
-  col += vec3(0.92, 0.98, 1.0) * flow * 1.05;
+  col += uFlowColor * flow * 2.0;
+  col += vec3(0.92, 0.98, 1.0) * flow * 0.9;
 
-  float alpha = uOpacity * (0.42 * base + flow * 0.9);
+  float alpha = uOpacity * (0.42 * base + flow * 0.85);
   alpha = clamp(alpha, 0.0, 0.95);
   gl_FragColor = vec4(col, alpha);
 }
@@ -457,7 +455,8 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
   const rimSegH = simple ? 12 : 40
   const glowSegW = simple ? 20 : 48
   const glowSegH = simple ? 10 : 24
-  const hexDetail = simple ? 1 : 2
+  // 六边形网格用较低细分，流光线更疏
+  const hexDetail = 1
 
   const membraneMat = makeMembraneMaterial()
   const membrane = new THREE.Mesh(
@@ -531,9 +530,10 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
     rimMat.uniforms.uTime.value = time
     if (glowMat) glowMat.uniforms.uTime.value = time
 
-    // 出现动画（无持续呼吸）
-    const appear = Math.min(1, life * 3.5)
+    // 出现动画：超必杀弹出（略过冲后回落）
+    const appear = Math.min(1, life * 5.5)
     const s = THREE.MathUtils.smoothstep(appear, 0, 1)
+    const overshoot = s < 1 ? 1 + 0.12 * Math.sin(s * Math.PI) : 1
 
     let fade = 1
     if (fadingOut) {
@@ -543,7 +543,7 @@ export function createHeroCageMesh(radius: number = HERO_SKILLS.r.radius): HeroC
     }
 
     const vis = s * fade
-    const pop = 0.88 + 0.12 * vis
+    const pop = (0.72 + 0.28 * vis) * overshoot
     membrane.scale.set(pop, heightScale * pop, pop)
     rimWave.scale.set(pop, heightScale * pop, pop)
     hex.mesh.scale.set(pop, heightScale * pop, pop)
@@ -676,6 +676,43 @@ export function createHeroAimRing(radius: number = HERO_SKILLS.r.radius): THREE.
   fill.position.y = 0.05
 
   g.add(fill, mid, outer)
+  return g
+}
+
+/** 点选技能施法距离圈（以英雄为中心） */
+export function createHeroCastRangeRing(radius: number = 10): THREE.Group {
+  const g = new THREE.Group()
+  g.name = 'heroCastRange'
+  g.visible = false
+  const segs = 96
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(radius * 0.992, radius, segs),
+    new THREE.MeshBasicMaterial({
+      color: 0x94a3b8,
+      transparent: true,
+      opacity: 0.65,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  )
+  ring.rotation.x = -Math.PI / 2
+  ring.position.y = 0.04
+  ring.name = 'castRangeRing'
+  const soft = new THREE.Mesh(
+    new THREE.RingGeometry(radius * 0.984, radius * 0.992, segs),
+    new THREE.MeshBasicMaterial({
+      color: 0xcbd5e1,
+      transparent: true,
+      opacity: 0.22,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  )
+  soft.rotation.x = -Math.PI / 2
+  soft.position.y = 0.035
+  g.add(soft, ring)
   return g
 }
 

@@ -5,11 +5,14 @@ import {
   HERO_SKILLS,
   HERO_BUFFS,
   BM_SKILLS,
+  BEACH_SKILLS,
+  beachEScale,
   heroSkillUpgradeCost,
   heroBuffUpgradeCost,
   heroAtkSpeedMul,
   heroSkillLabel,
   isBusinessManHero,
+  isBeachHero,
   getUnitDef,
   isTurretId,
   PLAYER_CARDS,
@@ -125,6 +128,14 @@ export interface UnitInstance {
   animSpeedMul?: number
   /** 普攻动作播放速率（攻速增益） */
   attackAnimMul?: number
+  /** 模型视觉缩放（海滩旅人巨化等） */
+  visualScale?: number
+  /** 视觉高度（Three.js Y，钻冲跃起等） */
+  visualY?: number
+  /** 视觉俯仰角（弧度，正值头朝下） */
+  visualPitch?: number
+  /** 视觉隐藏（钻冲隐身期间隐藏人模） */
+  visualHidden?: boolean
   /**
    * 普攻挥击：前摇到出拳/出脚才结算伤害，后摇结束才可再动/再攻。
    * 移动会取消（见 cancelAttackSwing）。
@@ -277,6 +288,61 @@ export type HeroWindZone = {
   radius: number
   left: number
   slowMul: number
+  /** 风向（世界 XZ，已归一化；用于蔓延与风向特效） */
+  dirX: number
+  dirY: number
+}
+
+/** 海滩旅人 W：短时引力场 */
+export type HeroBeachPullZone = {
+  x: number
+  y: number
+  radius: number
+  left: number
+  pullSpeed: number
+  tickDamage: number
+  tickInterval: number
+  tickAcc: number
+}
+
+/** 海滩旅人 R：标记目标上的钻头锥 */
+export type HeroBeachRMark = {
+  uid: string
+  /** 圆锥尖端方向（施放时锁定） */
+  aimDx: number
+  aimDy: number
+  aimDz: number
+  /** -1 未命中；0..1 刺入中；>=1 已收束 */
+  pierceT: number
+  struck: boolean
+}
+
+/** 海滩旅人 R：起跳隐身 → 依次打击标记 → 结束时回退释放点现身 */
+export type HeroBeachRState = {
+  phase: 'rise' | 'strike' | 'return'
+  phaseElapsed: number
+  /** 释放原点（仅技能结束时返回） */
+  originX: number
+  originY: number
+  /** 点选瞄准中心 */
+  aimX: number
+  aimY: number
+  faceDx: number
+  faceDz: number
+  marks: HeroBeachRMark[]
+  /** 当前打击下标 */
+  strikeIndex: number
+  /** 当前段：飞向目标 / 刺入 */
+  strikeSub: 'travel' | 'pierce'
+  /** 本段位移起点 */
+  travelFromX: number
+  travelFromY: number
+  travelToX: number
+  travelToY: number
+  /** 残影：距上次生成的累计路程 */
+  ghostDistAcc: number
+  lastGhostX: number
+  lastGhostY: number
 }
 
 export class GameState {
@@ -354,6 +420,10 @@ export class GameState {
   /** 商人 E 浴火回血累计 */
   private heroEHealAcc = 0
   private nextFireZoneId = 1
+  /** 海滩旅人引力场 */
+  heroBeachPullZone: HeroBeachPullZone | null = null
+  /** 海滩旅人 R 钻冲；null 表示未施放 */
+  heroBeachR: HeroBeachRState | null = null
   /** 禁锢罩运行时 */
   heroCage: { x: number; y: number; radius: number; left: number } | null = null
   /** Q 翻滚位移中 */
@@ -1272,10 +1342,15 @@ export class GameState {
     this.heroEHealAcc = 0
     this.heroFireZones = []
     this.heroWindZone = null
+    this.heroBeachPullZone = null
+    this.heroBeachR = null
     this.heroAimingW = false
     this.heroReviveLeft = null
     this.clearHeroFieldEffects()
     this.placeHeroCrystals()
+    if (isBeachHero(defId)) {
+      this.applyBeachEPassive(hero, this.heroSkillLv.e)
+    }
     this.heroHpHistory = [hero.hp]
     this.heroHpSampleAcc = 0
     this.heroIntermissionLeft = null
@@ -1283,8 +1358,10 @@ export class GameState {
     this.spawnWaveEnemies()
     this.phase = 'combat'
     const tip = isBusinessManHero(defId)
-      ? '商店(N)买增益 · 风火技能已开局 Lv1'
-      : '商店(N)买增益 · 技能已开局 Lv1'
+      ? '点击己方水晶买增益 · 风火技能已开局 Lv1'
+      : isBeachHero(defId)
+        ? '点击己方水晶买增益 · 火球/引力/巨化已开局 Lv1'
+        : '点击己方水晶买增益 · 技能已开局 Lv1'
     this.message = `英雄模式 · ${def.name} 出战！${tip}`
     return true
   }
@@ -1295,6 +1372,7 @@ export class GameState {
     if (!this.heroUnit || this.heroUnit.hp <= 0) return
     if (this.heroReviveLeft != null) return
     if (this.heroDash) return
+    if (this.heroBeachR) return
     this.cancelAttackSwing(this.heroUnit)
     this.heroMoveTarget = { x, y }
     this.heroAttackUid = null
@@ -1307,6 +1385,7 @@ export class GameState {
     if (this.playMode !== 'hero' || this.phase !== 'combat') return
     if (!this.heroUnit || this.heroUnit.hp <= 0) return
     if (this.heroDash) return
+    if (this.heroBeachR) return
     if (this.heroReviveLeft != null) return
     if (uid === 'enemy_crystal') {
       if (!this.enemyCrystal || this.enemyCrystal.hp <= 0) return
@@ -1368,13 +1447,15 @@ export class GameState {
     return true
   }
 
-  /** S：取消移动 / 攻击锁定 / 挥击 / R 瞄准 / A 待命 / 翻滚 */
+  /** S：取消移动 / 攻击锁定 / 挥击 / R 瞄准 / A 待命 / 翻滚（钻冲进行中不可打断） */
   heroCancelAll() {
     if (this.playMode !== 'hero') return
+    if (this.heroBeachR) return
     const hero = this.heroUnit
     this.heroMoveTarget = null
     this.heroAttackUid = null
     this.heroAimingR = false
+    this.heroAimingW = false
     this.heroAttackPending = false
     this.heroDash = null
     if (hero) this.cancelAttackSwing(hero)
@@ -1383,6 +1464,17 @@ export class GameState {
   /** 是否商人英雄 */
   isBusinessMan(): boolean {
     return isBusinessManHero(this.heroUnit?.defId)
+  }
+
+  /** 是否海滩旅人 */
+  isBeach(): boolean {
+    return isBeachHero(this.heroUnit?.defId)
+  }
+
+  private heroRUnlockWave(): number {
+    if (this.isBusinessMan()) return BM_SKILLS.rUnlockWave
+    if (this.isBeach()) return BEACH_SKILLS.rUnlockWave
+    return HERO_SKILLS.rUnlockWave
   }
 
   /** 当前技能显示名 */
@@ -1404,7 +1496,7 @@ export class GameState {
   canUpgradeHeroSkill(skill: HeroSkillId): boolean {
     if (this.playMode !== 'hero') return false
     if (this.phase !== 'combat' && this.phase !== 'victory') return false
-    const unlockWave = this.isBusinessMan() ? BM_SKILLS.rUnlockWave : HERO_SKILLS.rUnlockWave
+    const unlockWave = this.heroRUnlockWave()
     if (skill === 'r' && this.wave < unlockWave) return false
     return this.heroUpgradeCost(skill) != null
   }
@@ -1415,7 +1507,7 @@ export class GameState {
    */
   upgradeHeroSkill(skill: HeroSkillId): boolean {
     if (!this.canUpgradeHeroSkill(skill)) {
-      const unlockWave = this.isBusinessMan() ? BM_SKILLS.rUnlockWave : HERO_SKILLS.rUnlockWave
+      const unlockWave = this.heroRUnlockWave()
       if (skill === 'r' && this.wave < unlockWave) {
         this.message = `大招需第 ${unlockWave} 波后才能学习`
       } else if (this.heroUpgradeCost(skill) == null) {
@@ -1436,8 +1528,23 @@ export class GameState {
       this.heroWCharges = 1
       this.heroWChargeAcc = 0
     }
+    if (skill === 'e' && this.isBeach()) {
+      const hero = this.heroUnit
+      if (hero) this.applyBeachEPassive(hero, lv, lv - 1)
+    }
     this.message = `${name} 升至 ${lv} 级（-${cost} 金）`
     return true
+  }
+
+  /** 巨化：按等级补生命与模型缩放；prevLv 用于差分加成 */
+  private applyBeachEPassive(hero: UnitInstance, level: number, prevLv = 0) {
+    const addLevels = Math.max(0, level - prevLv)
+    if (addLevels > 0) {
+      const addHp = BEACH_SKILLS.e.hpPerLevel * addLevels
+      hero.maxHp += addHp
+      if (hero.hp > 0) hero.hp = Math.min(hero.maxHp, hero.hp + addHp)
+    }
+    hero.visualScale = beachEScale(level)
   }
 
   heroBuffLevel(buff: HeroBuffId): number {
@@ -1499,9 +1606,10 @@ export class GameState {
     return true
   }
 
-  /** Q：宇航员时间漫游 / 商人狂风 */
+  /** Q：宇航员时间漫游 / 商人狂风 / 海滩火球 */
   castHeroQ(dirX: number, dirZ: number): CombatEvent[] {
     if (this.isBusinessMan()) return this.castBusinessQ()
+    if (this.isBeach()) return this.castBeachQ()
     return this.castAstronautQ(dirX, dirZ)
   }
 
@@ -1597,17 +1705,21 @@ export class GameState {
     const knockDist = BM_SKILLS.q.knockDist
     const duration = BM_SKILLS.q.duration
 
+    const fdx = hero.faceDx ?? 0
+    const fdy = hero.faceDz ?? -1
+    const flen = Math.hypot(fdx, fdy) || 1
+    const dirX = fdx / flen
+    const dirY = fdy / flen
     this.heroWindZone = {
       x: hero.x,
       y: hero.y,
       radius,
       left: duration,
       slowMul,
+      dirX,
+      dirY,
     }
-    const fdx = hero.faceDx ?? 0
-    const fdy = hero.faceDz ?? -1
-    const flen = Math.hypot(fdx, fdy) || 1
-    this.heroWindMoveDir = { x: fdx / flen, y: fdy / flen }
+    this.heroWindMoveDir = { x: dirX, y: dirY }
     this.heroWindPrevPos = { x: hero.x, y: hero.y }
     this.heroCdQ = BM_SKILLS.q.cooldown[lv - 1]
 
@@ -1618,6 +1730,8 @@ export class GameState {
       e.slowMul = Math.min(e.slowMul ?? 1, slowMul)
       e.slowLeft = Math.max(e.slowLeft ?? 0, duration)
       // 击退
+      const fromX = e.x
+      const fromY = e.y
       const len = d > 0.05 ? d : 1
       const nx = (e.x - hero.x) / len
       const ny = (e.y - hero.y) / len
@@ -1625,6 +1739,18 @@ export class GameState {
       e.y += ny * knockDist
       this.clampUnitToHeroArena(e)
       this.applyDamageToTarget(e, knockDmg, false, events, { attacker: hero })
+      events.push({
+        type: 'skill',
+        skillId: 'hero_bm_q_knock',
+        x: e.x,
+        y: e.y,
+        fromX,
+        fromY,
+        toX: e.x,
+        toY: e.y,
+        team: 'player',
+        color: 0x67e8f9,
+      })
     }
 
     events.push({
@@ -1633,14 +1759,84 @@ export class GameState {
       x: hero.x,
       y: hero.y,
       team: 'player',
-      color: BM_SKILLS.colorSoft,
+      color: 0x67e8f9,
     })
     return events
   }
 
-  /** W：宇航员时间膨胀 / 商人进入火矢瞄准 */
+  /** 海滩 Q：对右键锁定敌人发射火球 */
+  private castBeachQ(): CombatEvent[] {
+    const events: CombatEvent[] = []
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return events
+    const hero = this.heroUnit
+    const lv = this.heroSkillLevel('q')
+    if (lv <= 0) {
+      this.message = '尚未学习火球'
+      return events
+    }
+    if (!hero || hero.hp <= 0 || this.heroCdQ > 0 || this.heroBeachR) {
+      return events
+    }
+    if (!this.heroAttackUid) {
+      this.message = '需先右键锁定敌人'
+      return events
+    }
+    const target =
+      this.heroAttackUid === 'enemy_crystal'
+        ? this.enemyCrystal && this.enemyCrystal.hp > 0
+          ? this.enemyCrystal
+          : null
+        : this.enemyUnits.find((e) => e.uid === this.heroAttackUid && e.hp > 0) ?? null
+    if (!target) {
+      this.heroAttackUid = null
+      this.message = '需先右键锁定敌人'
+      return events
+    }
+    const dist = Math.hypot(target.x - hero.x, target.y - hero.y)
+    if (dist > BEACH_SKILLS.q.castRange) {
+      this.message = '超出火球施法距离'
+      return events
+    }
+
+    this.cancelAttackSwing(hero)
+    this.heroAimingR = false
+    this.heroAimingW = false
+    this.heroAttackPending = false
+    this.setFacing(hero, target.x, target.y)
+    this.heroCdQ = BEACH_SKILLS.q.cooldown[lv - 1]
+
+    const dmg = BEACH_SKILLS.q.damage[lv - 1]
+    const proj: CombatEvent = {
+      type: 'projectile',
+      style: 'flame',
+      x: target.x,
+      y: target.y,
+      fromX: hero.x,
+      fromY: hero.y,
+      toX: target.x,
+      toY: target.y,
+      team: 'player',
+      color: BEACH_SKILLS.color,
+    }
+    this.enqueueProjectile(hero, target, 'flame', dmg, events, proj)
+    events.push({
+      type: 'skill',
+      skillId: 'hero_beach_q',
+      x: target.x,
+      y: target.y,
+      fromX: hero.x,
+      fromY: hero.y,
+      toX: target.x,
+      toY: target.y,
+      team: 'player',
+      color: BEACH_SKILLS.color,
+    })
+    return events
+  }
+
+  /** W：宇航员时间膨胀 / 商人火矢瞄准 / 海滩引力瞄准 */
   castHeroW(): CombatEvent[] {
-    if (this.isBusinessMan()) {
+    if (this.isBusinessMan() || this.isBeach()) {
       this.beginHeroWAim()
       return []
     }
@@ -1683,16 +1879,21 @@ export class GameState {
 
   beginHeroWAim() {
     if (this.playMode !== 'hero' || this.phase !== 'combat') return
-    if (!this.isBusinessMan()) return
+    if (!this.isBusinessMan() && !this.isBeach()) return
     const hero = this.heroUnit
     const lv = this.heroSkillLevel('w')
     if (lv <= 0) {
-      this.message = '尚未学习火矢'
+      this.message = this.isBeach() ? '尚未学习引力场' : '尚未学习火矢'
       return
     }
     if (!hero || hero.hp <= 0) return
-    if (this.heroWCharges < 1) {
+    if (this.heroBeachR) return
+    if (this.isBusinessMan() && this.heroWCharges < 1) {
       this.message = '火矢充能不足'
+      return
+    }
+    if (this.isBeach() && this.heroCdW > 0) {
+      this.message = '引力场冷却中'
       return
     }
     this.heroAttackPending = false
@@ -1700,12 +1901,33 @@ export class GameState {
     this.heroAimingW = true
   }
 
+  /** 点选落点钳制到施法距离内 */
+  private clampHeroCastPoint(
+    ox: number,
+    oy: number,
+    tx: number,
+    ty: number,
+    maxRange: number,
+  ): { x: number; y: number } {
+    const dx = tx - ox
+    const dy = ty - oy
+    const dist = Math.hypot(dx, dy)
+    if (dist <= maxRange || dist < 0.01) return { x: tx, y: ty }
+    const s = maxRange / dist
+    return { x: ox + dx * s, y: oy + dy * s }
+  }
+
   cancelHeroWAim() {
     this.heroAimingW = false
   }
 
-  /** 商人 W：火矢落点 */
+  /** 商人 W / 海滩 W：落点确认 */
   confirmHeroW(x: number, y: number): CombatEvent[] {
+    if (this.isBeach()) return this.confirmBeachW(x, y)
+    return this.confirmBusinessW(x, y)
+  }
+
+  private confirmBusinessW(x: number, y: number): CombatEvent[] {
     const events: CombatEvent[] = []
     if (!this.heroAimingW || !this.isBusinessMan()) return events
     if (this.playMode !== 'hero' || this.phase !== 'combat') return events
@@ -1717,14 +1939,11 @@ export class GameState {
     }
     let tx = x
     let ty = y
+    const clamped = this.clampHeroCastPoint(hero.x, hero.y, tx, ty, BM_SKILLS.w.castRange)
+    tx = clamped.x
+    ty = clamped.y
     const dx = tx - hero.x
     const dy = ty - hero.y
-    const dist = Math.hypot(dx, dy)
-    const maxR = BM_SKILLS.w.castRange
-    if (dist > maxR && dist > 0.01) {
-      tx = hero.x + (dx / dist) * maxR
-      ty = hero.y + (dy / dist) * maxR
-    }
     this.heroAimingW = false
     this.heroWCharges -= 1
     this.cancelAttackSwing(hero)
@@ -1765,12 +1984,76 @@ export class GameState {
     return events
   }
 
+  private confirmBeachW(x: number, y: number): CombatEvent[] {
+    const events: CombatEvent[] = []
+    if (!this.heroAimingW || !this.isBeach()) return events
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return events
+    const hero = this.heroUnit
+    const lv = this.heroSkillLevel('w')
+    if (!hero || hero.hp <= 0 || lv <= 0 || this.heroCdW > 0) {
+      this.heroAimingW = false
+      return events
+    }
+    const clamped = this.clampHeroCastPoint(hero.x, hero.y, x, y, BEACH_SKILLS.w.castRange)
+    const tx = clamped.x
+    const ty = clamped.y
+    const dx = tx - hero.x
+    const dy = ty - hero.y
+    this.heroAimingW = false
+    this.cancelAttackSwing(hero)
+    if (Math.hypot(dx, dy) > 0.05) {
+      hero.faceDx = dx
+      hero.faceDz = dy
+    }
+
+    const impact = BEACH_SKILLS.w.impactDamage[lv - 1]
+    const zoneR = BEACH_SKILLS.w.radius
+    for (const e of this.enemyUnits) {
+      if (e.hp <= 0) continue
+      if (Math.hypot(e.x - tx, e.y - ty) <= zoneR) {
+        this.applyDamageToTarget(e, impact, false, events, { attacker: hero })
+      }
+    }
+    this.heroBeachPullZone = {
+      x: tx,
+      y: ty,
+      radius: zoneR,
+      left: BEACH_SKILLS.w.duration,
+      pullSpeed: BEACH_SKILLS.w.pullSpeed,
+      tickDamage: BEACH_SKILLS.w.tickDamage[lv - 1],
+      tickInterval: BEACH_SKILLS.w.tickInterval,
+      tickAcc: 0,
+    }
+    this.heroCdW = BEACH_SKILLS.w.cooldown[lv - 1]
+    events.push({
+      type: 'skill',
+      skillId: 'hero_beach_w',
+      x: tx,
+      y: ty,
+      fromX: hero.x,
+      fromY: hero.y,
+      toX: tx,
+      toY: ty,
+      team: 'player',
+      color: BEACH_SKILLS.colorSoft,
+    })
+    return events
+  }
+
   beginHeroRAim() {
     if (this.playMode !== 'hero' || this.phase !== 'combat') return
     if (!this.heroUnit || this.heroUnit.hp <= 0 || this.heroCdR > 0) return
+    if (this.heroBeachR) {
+      this.message = '钻冲进行中'
+      return
+    }
     const lv = this.heroSkillLevel('r')
     if (lv <= 0) {
-      this.message = this.isBusinessMan() ? '尚未学习炎扇' : '尚未学习禁锢穹顶'
+      this.message = this.isBeach()
+        ? '尚未学习钻冲'
+        : this.isBusinessMan()
+          ? '尚未学习炎扇'
+          : '尚未学习禁锢穹顶'
       return
     }
     this.heroAttackPending = false
@@ -1778,12 +2061,177 @@ export class GameState {
     this.heroAimingR = true
   }
 
+  /** 海滩 R：点选瞄准环，环内随机最多 3 敌标记；起跳隐身依次打击，结束回原点 */
+  private confirmBeachR(x: number, y: number): CombatEvent[] {
+    const events: CombatEvent[] = []
+    if (!this.heroAimingR || !this.isBeach()) return events
+    if (this.playMode !== 'hero' || this.phase !== 'combat') return events
+    const hero = this.heroUnit
+    const lv = this.heroSkillLevel('r')
+    if (!hero || hero.hp <= 0 || this.heroCdR > 0 || lv <= 0) {
+      this.heroAimingR = false
+      return events
+    }
+    if (this.heroBeachR) {
+      this.heroAimingR = false
+      return events
+    }
+
+    let clamped = this.clampHeroCastPoint(hero.x, hero.y, x, y, BEACH_SKILLS.r.castRange)
+    let fdx = clamped.x - hero.x
+    let fdy = clamped.y - hero.y
+    let dist = Math.hypot(fdx, fdy)
+    if (dist < 0.05) {
+      fdx = hero.faceDx ?? 0
+      fdy = hero.faceDz ?? -1
+      dist = Math.hypot(fdx, fdy) || 1
+      fdx /= dist
+      fdy /= dist
+      dist = 0
+    } else {
+      fdx /= dist
+      fdy /= dist
+    }
+    if (dist < BEACH_SKILLS.r.minCastRange) {
+      clamped = {
+        x: hero.x + fdx * BEACH_SKILLS.r.minCastRange,
+        y: hero.y + fdy * BEACH_SKILLS.r.minCastRange,
+      }
+      const probe = { ...hero, x: clamped.x, y: clamped.y }
+      this.clampHeroToBoard(probe)
+      clamped = { x: probe.x, y: probe.y }
+      fdx = clamped.x - hero.x
+      fdy = clamped.y - hero.y
+      dist = Math.hypot(fdx, fdy) || 1
+      fdx /= dist
+      fdy /= dist
+    }
+
+    const candidates = this.enemyUnits.filter(
+      (e) =>
+        e.hp > 0 &&
+        Math.hypot(e.x - clamped.x, e.y - clamped.y) <= BEACH_SKILLS.r.lockRadius,
+    )
+    if (candidates.length === 0) {
+      this.message = '瞄准环内没有敌人'
+      return events
+    }
+    // 随机打乱后取最多 maxTargets
+    for (let i = candidates.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      const tmp = candidates[i]!
+      candidates[i] = candidates[j]!
+      candidates[j] = tmp
+    }
+    const picked = candidates.slice(0, BEACH_SKILLS.r.maxTargets)
+
+    hero.faceDx = fdx
+    hero.faceDz = fdy
+
+    this.heroAimingR = false
+    this.heroAimingW = false
+    this.heroAttackPending = false
+    this.cancelAttackSwing(hero)
+    this.heroMoveTarget = null
+    this.heroAttackUid = null
+    this.heroCdR = BEACH_SKILLS.r.cooldown
+
+    const aim = this.computeBeachRConeAim(fdx, fdy)
+    const marks: HeroBeachRMark[] = picked.map((e) => ({
+      uid: e.uid,
+      aimDx: aim.aimDx,
+      aimDy: aim.aimDy,
+      aimDz: aim.aimDz,
+      pierceT: -1,
+      struck: false,
+    }))
+
+    this.heroBeachR = {
+      phase: 'rise',
+      phaseElapsed: 0,
+      originX: hero.x,
+      originY: hero.y,
+      aimX: clamped.x,
+      aimY: clamped.y,
+      faceDx: fdx,
+      faceDz: fdy,
+      marks,
+      strikeIndex: 0,
+      strikeSub: 'travel',
+      travelFromX: hero.x,
+      travelFromY: hero.y,
+      travelToX: hero.x,
+      travelToY: hero.y,
+      ghostDistAcc: 0,
+      lastGhostX: hero.x,
+      lastGhostY: hero.y,
+    }
+
+    events.push({
+      type: 'skill',
+      skillId: 'hero_beach_r_start',
+      x: hero.x,
+      y: hero.y,
+      toX: clamped.x,
+      toY: clamped.y,
+      team: 'player',
+      color: BEACH_SKILLS.colorSoft,
+    })
+    return events
+  }
+
+  /** 钻冲进行中不可取消（无敌连斩） */
+  cancelBeachRSkill(): boolean {
+    if (!this.heroBeachR || !this.isBeach()) return false
+    this.message = '钻冲进行中'
+    return false
+  }
+
+  /** 固定倾角 π/4：尖端朝地，水平沿施法朝向 */
+  private computeBeachRConeAim(faceDx: number, faceDz: number): {
+    aimDx: number
+    aimDy: number
+    aimDz: number
+  } {
+    let dx = faceDx
+    let dz = faceDz
+    let hl = Math.hypot(dx, dz)
+    if (hl < 0.08) {
+      dx = 0
+      dz = -1
+      hl = 1
+    } else {
+      dx /= hl
+      dz /= hl
+    }
+    const tiltFromUp = Math.PI / 4
+    let aimDx = dx * Math.sin(tiltFromUp)
+    let aimDy = -Math.cos(tiltFromUp)
+    let aimDz = dz * Math.sin(tiltFromUp)
+    const alen = Math.hypot(aimDx, aimDy, aimDz) || 1
+    aimDx /= alen
+    aimDy /= alen
+    aimDz /= alen
+    return { aimDx, aimDy, aimDz }
+  }
+
+  private clearBeachRState(hero?: UnitInstance | null) {
+    const h = hero ?? this.heroUnit
+    this.heroBeachR = null
+    if (h) {
+      delete h.visualHidden
+      delete h.visualY
+      delete h.visualPitch
+    }
+  }
+
   cancelHeroRAim() {
     this.heroAimingR = false
   }
 
-  /** R：宇航员禁锢罩 / 商人炎扇 */
+  /** R：宇航员禁锢罩 / 商人炎扇 / 海滩钻冲标记连斩 */
   confirmHeroR(x: number, y: number): CombatEvent[] {
+    if (this.isBeach()) return this.confirmBeachR(x, y)
     if (this.isBusinessMan()) return this.confirmBusinessR(x, y)
     return this.confirmAstronautR(x, y)
   }
@@ -1798,17 +2246,18 @@ export class GameState {
       this.heroAimingR = false
       return events
     }
+    const clamped = this.clampHeroCastPoint(hero.x, hero.y, x, y, HERO_SKILLS.r.castRange)
     this.heroCage = {
-      x,
-      y,
+      x: clamped.x,
+      y: clamped.y,
       radius: HERO_SKILLS.r.radius,
       left: HERO_SKILLS.r.duration[lv - 1],
     }
     this.heroCdR = HERO_SKILLS.r.cooldown
     this.heroAimingR = false
     this.cancelAttackSwing(hero)
-    const fdx = x - hero.x
-    const fdy = y - hero.y
+    const fdx = clamped.x - hero.x
+    const fdy = clamped.y - hero.y
     if (Math.hypot(fdx, fdy) > 0.05) {
       hero.faceDx = fdx
       hero.faceDz = fdy
@@ -1816,8 +2265,12 @@ export class GameState {
     events.push({
       type: 'skill',
       skillId: 'hero_r',
-      x,
-      y,
+      x: clamped.x,
+      y: clamped.y,
+      fromX: hero.x,
+      fromY: hero.y,
+      toX: clamped.x,
+      toY: clamped.y,
       team: 'player',
       color: HERO_SKILLS.colorSoft,
     })
@@ -1992,7 +2445,7 @@ export class GameState {
     const def = getUnitDef(hero.defId)
     hero.cooldown = Math.max(0, hero.cooldown - dt)
 
-    const inCage = !this.isBusinessMan() && this.isHeroInsideCage(hero)
+    const inCage = !this.isBusinessMan() && !this.isBeach() && this.isHeroInsideCage(hero)
     if (inCage) {
       hero.animSpeedMul = HERO_SKILLS.r.insideMoveSpeedMul
     } else if (hero.animSpeedMul != null) {
@@ -2000,12 +2453,19 @@ export class GameState {
     }
 
     // 持续回血
-    const regen = this.isBusinessMan() ? BM_SKILLS.regenPerSec : HERO_SKILLS.regenPerSec
+    const regen = this.isBusinessMan()
+      ? BM_SKILLS.regenPerSec
+      : this.isBeach()
+        ? BEACH_SKILLS.regenPerSec
+        : HERO_SKILLS.regenPerSec
     if (hero.hp > 0 && hero.hp < hero.maxHp) {
       hero.hp = Math.min(hero.maxHp, hero.hp + regen * dt)
     }
 
     this.sampleHeroHp(dt)
+
+    // 海滩 R：扔球站桩
+    if (this.tickBeachR(hero, dt, events)) return
 
     // Q 翻滚位移中：只更新位置，不接移动/普攻指令
     if (this.tickHeroDash(hero, dt)) return
@@ -2059,10 +2519,237 @@ export class GameState {
 
   private heroMoveSpeed(hero: UnitInstance, def: UnitDef): number {
     let speed = def.moveSpeed * (hero.slowMul ?? 1)
-    if (this.isHeroInsideCage(hero)) {
+    if (!this.isBusinessMan() && !this.isBeach() && this.isHeroInsideCage(hero)) {
       speed *= HERO_SKILLS.r.insideMoveSpeedMul
     }
     return speed
+  }
+
+  /** @returns true 表示本帧处于钻冲隐身连斩中（不可操作） */
+  private tickBeachR(hero: UnitInstance, dt: number, events: CombatEvent[]): boolean {
+    const st = this.heroBeachR
+    if (!st) return false
+    if (hero.hp <= 0) {
+      this.clearBeachRState(hero)
+      return false
+    }
+
+    // 全程：无敌不可操作（由 applyDamage 与指令拦截配合）
+    hero.cooldown = Math.max(hero.cooldown, 0.12)
+    this.setFacing(hero, st.aimX, st.aimY)
+    st.phaseElapsed += dt
+
+    if (st.phase === 'rise') {
+      const t = Math.min(1, st.phaseElapsed / BEACH_SKILLS.r.riseSec)
+      const ease = 1 - (1 - t) * (1 - t)
+      hero.visualY = BEACH_SKILLS.r.jumpHeight * ease
+      if (t < 1) return true
+
+      // 起跳结束：隐身，开始连斩（位置随后移动；结束才回原点）
+      hero.visualHidden = true
+      delete hero.visualY
+      events.push({
+        type: 'skill',
+        skillId: 'hero_beach_r_vanish',
+        x: hero.x,
+        y: hero.y,
+        team: 'player',
+        color: BEACH_SKILLS.colorSoft,
+      })
+      st.phase = 'strike'
+      st.phaseElapsed = 0
+      st.strikeIndex = 0
+      st.lastGhostX = hero.x
+      st.lastGhostY = hero.y
+      st.ghostDistAcc = 0
+      this.beginBeachRStrikeTravel(st, hero)
+      return true
+    }
+
+    if (st.phase === 'strike') {
+      // 跳过已死亡目标
+      let skipped = false
+      while (st.strikeIndex < st.marks.length) {
+        const mark = st.marks[st.strikeIndex]!
+        const foe = this.enemyUnits.find((e) => e.uid === mark.uid && e.hp > 0)
+        if (foe) break
+        mark.pierceT = 1
+        mark.struck = true
+        st.strikeIndex += 1
+        skipped = true
+      }
+      if (st.strikeIndex >= st.marks.length) {
+        this.beginBeachRReturn(st, hero)
+        return true
+      }
+      if (skipped) this.beginBeachRStrikeTravel(st, hero)
+
+      const mark = st.marks[st.strikeIndex]!
+      const foe = this.enemyUnits.find((e) => e.uid === mark.uid && e.hp > 0)!
+
+      if (st.strikeSub === 'travel') {
+        st.travelToX = foe.x
+        st.travelToY = foe.y
+        const t = Math.min(1, st.phaseElapsed / BEACH_SKILLS.r.travelSec)
+        const ease = t * t * (3 - 2 * t)
+        const prevX = hero.x
+        const prevY = hero.y
+        hero.x = st.travelFromX + (st.travelToX - st.travelFromX) * ease
+        hero.y = st.travelFromY + (st.travelToY - st.travelFromY) * ease
+        this.emitBeachRGhost(st, hero, prevX, prevY, events)
+        if (t < 1) return true
+
+        // 抵达：结算伤害，圆锥开始刺入
+        this.applyBeachRStrike(foe, hero, events)
+        mark.struck = true
+        mark.pierceT = 0
+        st.strikeSub = 'pierce'
+        st.phaseElapsed = 0
+        hero.x = foe.x
+        hero.y = foe.y
+        return true
+      }
+
+      // pierce：隐身贴在目标旁
+      const pt = Math.min(1, st.phaseElapsed / BEACH_SKILLS.r.strikeSec)
+      mark.pierceT = pt
+      hero.x = foe.x
+      hero.y = foe.y
+      if (pt < 1) return true
+
+      mark.pierceT = 1
+      st.strikeIndex += 1
+      st.phaseElapsed = 0
+      if (st.strikeIndex >= st.marks.length) {
+        this.beginBeachRReturn(st, hero)
+      } else {
+        this.beginBeachRStrikeTravel(st, hero)
+      }
+      return true
+    }
+
+    // return：隐身回退到释放点，结束时现身
+    const t = Math.min(1, st.phaseElapsed / BEACH_SKILLS.r.returnSec)
+    const ease = t * t * (3 - 2 * t)
+    const prevX = hero.x
+    const prevY = hero.y
+    hero.x = st.travelFromX + (st.travelToX - st.travelFromX) * ease
+    hero.y = st.travelFromY + (st.travelToY - st.travelFromY) * ease
+    this.emitBeachRGhost(st, hero, prevX, prevY, events)
+    if (t < 1) return true
+
+    hero.x = st.originX
+    hero.y = st.originY
+    events.push({
+      type: 'skill',
+      skillId: 'hero_beach_r_end',
+      x: st.originX,
+      y: st.originY,
+      team: 'player',
+      color: BEACH_SKILLS.color,
+    })
+    this.clearBeachRState(hero)
+    return true
+  }
+
+  /** 隐身位移：按路程刷残影 */
+  private emitBeachRGhost(
+    st: HeroBeachRState,
+    hero: UnitInstance,
+    prevX: number,
+    prevY: number,
+    events: CombatEvent[],
+  ) {
+    const step = Math.hypot(hero.x - prevX, hero.y - prevY)
+    if (step < 0.001) return
+    st.ghostDistAcc += step
+    const spacing = 0.42
+    while (st.ghostDistAcc >= spacing) {
+      st.ghostDistAcc -= spacing
+      events.push({
+        type: 'skill',
+        skillId: 'hero_beach_r_ghost',
+        x: hero.x,
+        y: hero.y,
+        fromX: st.lastGhostX,
+        fromY: st.lastGhostY,
+        team: 'player',
+        color: BEACH_SKILLS.color,
+      })
+      st.lastGhostX = hero.x
+      st.lastGhostY = hero.y
+    }
+  }
+
+  private beginBeachRStrikeTravel(st: HeroBeachRState, hero: UnitInstance) {
+    st.strikeSub = 'travel'
+    st.phaseElapsed = 0
+    st.travelFromX = hero.x
+    st.travelFromY = hero.y
+    const mark = st.marks[st.strikeIndex]
+    const foe = mark
+      ? this.enemyUnits.find((e) => e.uid === mark.uid && e.hp > 0)
+      : null
+    st.travelToX = foe?.x ?? hero.x
+    st.travelToY = foe?.y ?? hero.y
+  }
+
+  private beginBeachRReturn(st: HeroBeachRState, hero: UnitInstance) {
+    st.phase = 'return'
+    st.phaseElapsed = 0
+    st.travelFromX = hero.x
+    st.travelFromY = hero.y
+    st.travelToX = st.originX
+    st.travelToY = st.originY
+  }
+
+  private applyBeachRStrike(target: UnitInstance, hero: UnitInstance, events: CombatEvent[]) {
+    const lv = this.heroSkillLevel('r')
+    if (lv <= 0 || hero.hp <= 0 || target.hp <= 0) return
+    const dmg = BEACH_SKILLS.r.damage[lv - 1]!
+    this.applyDamageToTarget(target, dmg, false, events, { attacker: hero })
+    events.push({
+      type: 'skill',
+      skillId: 'hero_beach_r_strike',
+      x: target.x,
+      y: target.y,
+      fromX: hero.x,
+      fromY: hero.y,
+      team: 'player',
+      color: BEACH_SKILLS.color,
+    })
+  }
+
+  private tickBeachPullZone(dt: number, events: CombatEvent[]) {
+    const zone = this.heroBeachPullZone
+    if (!zone) return
+    const hero = this.heroUnit
+    zone.left -= dt
+    zone.tickAcc += dt
+    const pullStep = zone.pullSpeed * dt
+    for (const e of this.enemyUnits) {
+      if (e.hp <= 0) continue
+      const dx = zone.x - e.x
+      const dy = zone.y - e.y
+      const d = Math.hypot(dx, dy)
+      if (d > zone.radius || d < 0.08) continue
+      const nx = dx / d
+      const ny = dy / d
+      const step = Math.min(pullStep, d - 0.05)
+      e.x += nx * step
+      e.y += ny * step
+      this.clampUnitToHeroArena(e)
+    }
+    while (zone.tickAcc >= zone.tickInterval) {
+      zone.tickAcc -= zone.tickInterval
+      for (const e of this.enemyUnits) {
+        if (e.hp <= 0) continue
+        if (Math.hypot(e.x - zone.x, e.y - zone.y) > zone.radius) continue
+        if (hero) this.applyDamageToTarget(e, zone.tickDamage, false, events, { attacker: hero })
+        else this.applyDamageToTarget(e, zone.tickDamage, false, events)
+      }
+    }
+    if (zone.left <= 0) this.heroBeachPullZone = null
   }
 
   /** @returns true 表示本帧处于翻滚中 */
@@ -2086,11 +2773,19 @@ export class GameState {
     return true
   }
 
-  private tickHeroCage(dt: number) {
+  private tickHeroCage(dt: number, events: CombatEvent[]) {
     if (!this.heroCage) return
     const cage = this.heroCage
     cage.left -= dt
     if (cage.left <= 0) {
+      events.push({
+        type: 'skill',
+        skillId: 'hero_r_end',
+        x: cage.x,
+        y: cage.y,
+        team: 'player',
+        color: HERO_SKILLS.colorSoft,
+      })
       this.heroCage = null
       return
     }
@@ -2104,7 +2799,7 @@ export class GameState {
 
   private tickHeroCooldowns(dt: number) {
     let rate = dt
-    if (!this.isBusinessMan() && this.isHeroInsideCage()) {
+    if (!this.isBusinessMan() && !this.isBeach() && this.isHeroInsideCage()) {
       rate *= HERO_SKILLS.r.insideCooldownRateMul
     }
     this.heroCdQ = Math.max(0, this.heroCdQ - rate)
@@ -2151,14 +2846,17 @@ export class GameState {
             } else {
               const fdx = hero.faceDx ?? 0
               const fdy = hero.faceDz ?? 0
-              if (Math.hypot(fdx, fdy) > 0.05) {
-                this.heroWindMoveDir.x = fdx
-                this.heroWindMoveDir.y = fdy
+              const flen = Math.hypot(fdx, fdy)
+              if (flen > 0.05) {
+                this.heroWindMoveDir.x = fdx / flen
+                this.heroWindMoveDir.y = fdy / flen
               }
             }
           }
           wind.x = hero.x
           wind.y = hero.y
+          wind.dirX = this.heroWindMoveDir.x
+          wind.dirY = this.heroWindMoveDir.y
           this.heroWindPrevPos = { x: hero.x, y: hero.y }
         }
         for (const e of this.enemyUnits) {
@@ -2266,6 +2964,8 @@ export class GameState {
     this.heroAimingW = false
     this.heroAttackPending = false
     this.heroDash = null
+    this.clearBeachRState()
+    this.heroBeachPullZone = null
     this.heroFireZones = []
     this.heroWindZone = null
     this.heroWindPrevPos = null
@@ -2281,6 +2981,8 @@ export class GameState {
       delete u.shieldHp
       delete u.attackSwing
       delete u.animSpeedMul
+      delete u.visualY
+      delete u.visualPitch
     }
   }
 
@@ -2307,8 +3009,9 @@ export class GameState {
 
     if (this.playMode === 'hero') {
       this.tickHeroCooldowns(dt)
-      this.tickHeroCage(dt)
+      this.tickHeroCage(dt, events)
       this.tickBusinessField(dt, events)
+      this.tickBeachPullZone(dt, events)
       this.tickHeroRevive(dt)
     }
 
@@ -3184,6 +3887,7 @@ export class GameState {
   private projectileStyleFor(def: UnitDef): ProjectileStyle | null {
     switch (def.id) {
       case 'business_man':
+      case 'beach_character':
         return 'flame'
       case 'archer':
         return 'arrow'
@@ -3323,12 +4027,31 @@ export class GameState {
       if (damage <= 0) return
     }
 
-    // 英雄被动闪避（宇航员 E；商人无闪避）
+    // 英雄被动闪避（宇航员 E；商人/海滩无闪避）
     if (
       this.playMode === 'hero' &&
       target.uid === this.heroUid &&
       damage > 0 &&
-      !this.isBusinessMan()
+      this.heroBeachR
+    ) {
+      events.push({
+        type: 'block',
+        x: target.x,
+        y: target.y,
+        team: target.team,
+        color: BEACH_SKILLS.colorSoft,
+        floatText: '无敌',
+      })
+      return
+    }
+
+    // 英雄被动闪避（宇航员 E；商人/海滩无闪避）
+    if (
+      this.playMode === 'hero' &&
+      target.uid === this.heroUid &&
+      damage > 0 &&
+      !this.isBusinessMan() &&
+      !this.isBeach()
     ) {
       const eLv = this.heroSkillLevel('e')
       const dodge = eLv > 0 ? HERO_SKILLS.e.dodgeChance[eLv - 1] : 0
@@ -4114,6 +4837,8 @@ export class GameState {
     this.heroDash = null
     this.heroFireZones = []
     this.heroWindZone = null
+    this.heroBeachPullZone = null
+    this.heroBeachR = null
     this.heroWCharges = 0
     this.heroWChargeAcc = 0
     this.heroEHealAcc = 0

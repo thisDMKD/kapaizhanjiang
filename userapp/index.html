@@ -164,6 +164,27 @@
         </div>
       </div>
 
+      <!-- 英雄模式：点击己方水晶打开的增益面板 -->
+      <div id="hero-buff-modal" class="modal hero-buff-modal hidden" aria-hidden="true">
+        <div class="modal-backdrop hero-buff-backdrop" id="hero-buff-backdrop"></div>
+        <div class="modal-panel hero-buff-panel" role="dialog" aria-labelledby="hero-buff-title">
+          <div class="hero-buff-glow" aria-hidden="true"></div>
+          <header class="hero-buff-head">
+            <div class="hero-buff-head-copy">
+              <p class="hero-buff-eyebrow">守护水晶</p>
+              <h2 id="hero-buff-title">水晶共鸣</h2>
+              <p class="hero-buff-sub" id="hero-buff-hint">选择一项永久增益强化英雄</p>
+            </div>
+            <div class="hero-buff-head-right">
+              <div class="hero-buff-gold" id="hero-buff-gold" title="当前金币">0</div>
+              <button id="btn-hero-buff-close" type="button" class="icon-btn hero-buff-close" aria-label="关闭">×</button>
+            </div>
+          </header>
+          <div id="hero-buff-list" class="hero-buff-list" role="list"></div>
+          <p class="hero-buff-foot">再次点击水晶或按 Esc 关闭</p>
+        </div>
+      </div>
+
       <div id="fuse-overlay" class="fuse-overlay hidden" aria-hidden="true">
         <div class="fuse-fx"></div>
         <div class="fuse-stage"></div>
@@ -331,7 +352,7 @@
               <h3>三种玩法有什么不同</h3>
               <p><b>军团模式</b>：你从高处看整片战场，摆好兵后开战，士兵会自己走路、自己打架，你主要管买什么、放哪里。</p>
               <p><b>枪兵模式</b>：你变成一名枪兵走进战场。先用视角把兵放好，开战时自己开枪打怪。阵亡后本视角结束；清完一波会回到整备，继续准备下一波。</p>
-              <p><b>英雄模式</b>：横向长条战场，西侧我方水晶、东侧敌方水晶。出生在我方水晶旁，敌人从敌水晶前方刷新。推倒敌方水晶或清完全部波次即胜；我方水晶碎即败。英雄阵亡后约 10 秒在水晶旁复活。右键移动/攻击，A+左键锁定；Q/W/E/R 技能。</p>
+              <p><b>英雄模式</b>：横向长条战场，西侧我方水晶、东侧敌方水晶。出生在我方水晶旁，敌人从敌水晶前方刷新。推倒敌方水晶或清完全部波次即胜；我方水晶碎即败。英雄阵亡后约 10 秒在水晶旁复活。右键移动/攻击，A+左键锁定；Q/W/E/R 技能。<b>点击己方水晶</b>可打开增益面板购买攻击/生命/攻速强化。</p>
             </section>
             <section class="howto-sec">
               <h3>战场上要注意</h3>

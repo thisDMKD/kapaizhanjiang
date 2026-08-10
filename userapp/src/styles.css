@@ -1116,7 +1116,7 @@ body,
     inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
-/* 英雄增益商店：隐藏兵种 Tab / 数量 / 3D 预览 */
+/* 英雄增益商店：隐藏兵种 Tab / 数量 / 3D 预览（遗留，英雄模式已改用独立面板） */
 .shop-hero-buff .shop-tabs {
   display: none;
 }
@@ -1127,6 +1127,304 @@ body,
 
 .shop-hero-buff .shop-preview-wrap {
   display: none;
+}
+
+/* —— 英雄水晶增益面板 —— */
+.hero-buff-modal .modal-backdrop {
+  background:
+    radial-gradient(ellipse 70% 50% at 50% 40%, rgba(34, 211, 238, 0.12), transparent 60%),
+    rgba(2, 8, 18, 0.78);
+}
+
+.hero-buff-panel {
+  position: relative;
+  width: min(720px, calc(100% - 28px));
+  max-height: min(78vh, 560px);
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+  border-radius: 20px;
+  border: 1px solid rgba(103, 232, 249, 0.28);
+  background:
+    linear-gradient(155deg, rgba(18, 36, 58, 0.97) 0%, rgba(8, 16, 30, 0.98) 55%, rgba(12, 24, 42, 0.96) 100%);
+  box-shadow:
+    0 28px 80px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(255, 255, 255, 0.03) inset,
+    0 0 48px rgba(34, 211, 238, 0.08);
+  animation: hero-buff-in 0.28s ease-out;
+}
+
+@keyframes hero-buff-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-buff-panel {
+    animation: none;
+  }
+}
+
+.hero-buff-glow {
+  pointer-events: none;
+  position: absolute;
+  inset: -20% -10% auto;
+  height: 55%;
+  background: radial-gradient(ellipse at 50% 0%, rgba(56, 189, 248, 0.22), transparent 70%);
+  opacity: 0.9;
+}
+
+.hero-buff-head {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 20px 20px 12px;
+}
+
+.hero-buff-eyebrow {
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(125, 211, 252, 0.75);
+  margin-bottom: 4px;
+}
+
+.hero-buff-head h2 {
+  font-size: 1.45rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  background: linear-gradient(120deg, #ecfeff, #67e8f9 55%, #38bdf8);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.hero-buff-sub {
+  margin-top: 6px;
+  font-size: 0.82rem;
+  color: rgba(186, 230, 253, 0.72);
+  line-height: 1.4;
+}
+
+.hero-buff-head-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.hero-buff-gold {
+  min-width: 64px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(250, 204, 21, 0.35);
+  background: linear-gradient(180deg, rgba(250, 204, 21, 0.18), rgba(161, 98, 7, 0.22));
+  color: #fde68a;
+  font-size: 0.95rem;
+  font-weight: 800;
+  text-align: center;
+  box-shadow: 0 0 20px rgba(250, 204, 21, 0.12);
+}
+
+.hero-buff-gold::after {
+  content: ' 金';
+  font-weight: 700;
+  font-size: 0.78em;
+  opacity: 0.85;
+}
+
+.hero-buff-close {
+  background: rgba(51, 65, 85, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.hero-buff-list {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 8px 18px 16px;
+}
+
+@media (max-width: 640px) {
+  .hero-buff-list {
+    grid-template-columns: 1fr;
+    max-height: 52vh;
+    overflow: auto;
+  }
+}
+
+.hero-buff-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 14px 12px;
+  border-radius: 16px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background:
+    linear-gradient(165deg, rgba(30, 41, 59, 0.88), rgba(15, 23, 42, 0.92));
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: default;
+  overflow: hidden;
+  transition:
+    border-color 0.2s ease,
+    transform 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+.hero-buff-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, var(--buff-accent, #67e8f9), transparent);
+  opacity: 0.85;
+}
+
+.hero-buff-card:hover {
+  border-color: color-mix(in srgb, var(--buff-accent, #67e8f9) 55%, transparent);
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+}
+
+.hero-buff-card.is-max {
+  opacity: 0.72;
+}
+
+.hero-buff-card-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hero-buff-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-size: 1.15rem;
+  font-weight: 900;
+  color: #0f172a;
+  background: linear-gradient(145deg, var(--buff-accent, #67e8f9), color-mix(in srgb, var(--buff-accent, #67e8f9) 55%, #0f172a));
+  box-shadow: 0 0 18px color-mix(in srgb, var(--buff-accent, #67e8f9) 35%, transparent);
+}
+
+.hero-buff-card-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hero-buff-card-title strong {
+  font-size: 1.05rem;
+  font-weight: 800;
+}
+
+.hero-buff-card-title small {
+  font-size: 0.72rem;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+
+.hero-buff-lv {
+  margin-top: 2px;
+}
+
+.hero-buff-lv-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  color: rgba(186, 230, 253, 0.7);
+  margin-bottom: 5px;
+}
+
+.hero-buff-lv-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+}
+
+.hero-buff-lv-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--buff-accent, #67e8f9), #ecfeff);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--buff-accent, #67e8f9) 50%, transparent);
+  transition: width 0.25s ease;
+}
+
+.hero-buff-card-desc {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: rgba(203, 213, 225, 0.88);
+  min-height: 2.9em;
+}
+
+.hero-buff-card-next {
+  font-size: 0.75rem;
+  color: color-mix(in srgb, var(--buff-accent, #67e8f9) 85%, #fff);
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--buff-accent, #67e8f9) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--buff-accent, #67e8f9) 22%, transparent);
+}
+
+.hero-buff-buy {
+  margin-top: auto;
+  width: 100%;
+  height: 40px;
+  border: none;
+  border-radius: 11px;
+  font: inherit;
+  font-weight: 800;
+  font-size: 0.9rem;
+  cursor: pointer;
+  color: #0b1220;
+  background: linear-gradient(180deg, #67e8f9, #0891b2);
+  box-shadow: 0 8px 18px rgba(8, 145, 178, 0.35);
+  transition: filter 0.15s ease, transform 0.15s ease;
+}
+
+.hero-buff-buy:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.hero-buff-buy:disabled {
+  cursor: not-allowed;
+  color: rgba(226, 232, 240, 0.55);
+  background: rgba(51, 65, 85, 0.85);
+  box-shadow: none;
+}
+
+.hero-buff-buy.is-poor:not(:disabled) {
+  opacity: 0.55;
+  filter: grayscale(0.25);
+}
+
+.hero-buff-foot {
+  position: relative;
+  z-index: 1;
+  padding: 0 20px 16px;
+  font-size: 0.72rem;
+  color: rgba(148, 163, 184, 0.7);
+  text-align: center;
 }
 
 .shop-head {
@@ -2327,6 +2625,23 @@ body.card-dragging * {
 
 .crystal-hp .hp-fill {
   background: #22d3ee;
+}
+
+.crystal-shop-hint {
+  margin-top: 3px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #a5f3fc;
+  background: rgba(8, 47, 73, 0.75);
+  border: 1px solid rgba(103, 232, 249, 0.35);
+  white-space: nowrap;
+}
+
+.crystal-shop-hint.hidden {
+  display: none;
 }
 
 .star-badge {
@@ -3646,22 +3961,20 @@ html.gfx-hide-unit-names .unit-name {
   line-height: 1;
   cursor: pointer;
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
+  display: none;
+}
+
+.hero-skill-up.is-upgradable {
+  display: block;
 }
 
 .hero-skill-up:hover:not(:disabled) {
   filter: brightness(1.1);
 }
 
-.hero-skill-up:disabled,
-.hero-skill-up.is-locked,
-.hero-skill-up.is-max {
-  opacity: 0;
+.hero-skill-up:disabled {
+  display: none;
   pointer-events: none;
-}
-
-.hero-skill-up.is-poor:not(:disabled) {
-  opacity: 0.45;
-  filter: grayscale(0.4);
 }
 
 .hero-skill {

@@ -204,6 +204,13 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
     return
   }
 
+  if (unit.visualHidden) {
+    view.root.visible = false
+    view.lastX = unit.x
+    view.lastZ = unit.y
+    return
+  }
+
   view.root.visible = true
 
   const dx = unit.x - view.lastX
@@ -232,8 +239,13 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
     }
     view.turret?.update(dt)
   } else if (view.hasCharacterModel) {
-    // 人模不 bob，避免脚滑
-    view.root.position.set(unit.x, 0, unit.y)
+    // 人模不 bob，避免脚滑；钻冲等可用 visualY / visualPitch
+    const vy = unit.visualY ?? 0
+    view.root.position.set(unit.x, vy, unit.y)
+    const vs = unit.visualScale ?? 1
+    if (Math.abs(view.root.scale.x - vs) > 0.001) {
+      view.root.scale.setScalar(vs)
+    }
 
     // 优先用战斗面朝（稳定）；仅大幅位移时才用速度方向
     const hasFace =
@@ -248,11 +260,31 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
     } else {
       targetYaw = unit.team === 'player' ? Math.PI : 0
     }
-    const curYaw = view.root.rotation.y
-    view.root.rotation.y = curYaw + shortestAngleDelta(curYaw, targetYaw) * Math.min(1, dt * 10)
+    const pitch = unit.visualPitch ?? 0
+    if (pitch > 0.001) {
+      // 钻冲俯身：直接锁定 yaw + pitch，避免平滑抢姿态
+      view.root.rotation.order = 'YXZ'
+      view.root.rotation.y = targetYaw
+      view.root.rotation.x = pitch
+      view.root.rotation.z = 0
+      // 血条保持屏幕朝上，避免倒挂
+      view.label.rotation.set(-pitch, 0, 0)
+    } else {
+      view.root.rotation.order = 'YXZ'
+      view.root.rotation.x = 0
+      view.root.rotation.z = 0
+      view.label.rotation.set(0, 0, 0)
+      const curYaw = view.root.rotation.y
+      view.root.rotation.y = curYaw + shortestAngleDelta(curYaw, targetYaw) * Math.min(1, dt * 10)
+    }
 
     if (view.character) {
-      view.character.update(dt)
+      const stunned = (unit.stunLeft ?? 0) > 0
+      // 宇航员 R 禁锢等：眩晕时暂停人模动画，定格当前姿势
+      view.character.update(stunned ? 0 : dt)
+      if (stunned) {
+        // 不切 Run/Idle，保持被定住的那一帧
+      } else {
       const cur = view.character.current?.toLowerCase() ?? ''
       const runScale = unit.animSpeedMul ?? 1
       const playRun = (fade: number) => {
@@ -267,20 +299,32 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
       if (cur.includes('death')) {
         // 死亡由技能接管，不切 Run/Idle
       } else if (view.skillAnimUntil != null && performance.now() < view.skillAnimUntil) {
-        // R 等技能一次性动作锁定期
+        // R 等技能一次性动作锁定期：开始移动则打断切跑步（钻冲俯身期间不打断）
+        if (moving && !(unit.visualPitch != null && unit.visualPitch > 0.001)) {
+          view.skillAnimUntil = undefined
+          playRun(0.1)
+        }
       } else if (view.skillAnimUntil != null) {
         // 锁定期结束：强制离开技能定格姿势
         view.skillAnimUntil = undefined
-        if (moving) playRun(0.12)
+        if (unit.visualPitch != null && unit.visualPitch > 0.001) {
+          // 钻冲仍在俯身：保持当前剪辑
+        } else if (moving) playRun(0.12)
         else view.character.play('Idle_Gun', 0.12)
       } else if (cur.includes('roll') && view.character.isCurrentPlaying()) {
         // 翻滚进行中
-      } else if (cur.includes('roll')) {
-        // 翻滚已结束但 current 仍停在 roll → 立刻还原移动/待机
-        if (moving) playRun(0.12)
+      } else if (cur.includes('roll') || (unit.visualPitch != null && unit.visualPitch > 0.001)) {
+        // 翻滚已结束 / 钻冲俯身：不切 Run 抢姿态
+        if (unit.visualPitch != null && unit.visualPitch > 0.001) {
+          // hold
+        } else if (moving) playRun(0.12)
         else view.character.play('Idle_Gun', 0.12)
       } else if (cur.includes('interact') && view.character.isCurrentPlaying()) {
-        // R 施法 Interact 进行中
+        // R 施法 Interact 进行中：移动则打断切跑步
+        if (moving) {
+          view.skillAnimUntil = undefined
+          playRun(0.1)
+        }
       } else if (cur.includes('interact')) {
         if (moving) playRun(0.12)
         else view.character.play('Idle_Gun', 0.12)
@@ -301,11 +345,13 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
         // 罩内加速时同步跑步速率；离开罩后恢复 1
         view.character.setTimeScale(runScale)
       }
+      }
     }
   } else {
-    const bob = Math.sin(time * 2.2 + view.bobPhase) * 0.04
+    const stunned = (unit.stunLeft ?? 0) > 0
+    const bob = stunned ? 0 : Math.sin(time * 2.2 + view.bobPhase) * 0.04
     view.root.position.set(unit.x, bob, unit.y)
-    view.root.rotation.y = time * 0.4 + view.bobPhase * 0.2
+    if (!stunned) view.root.rotation.y = time * 0.4 + view.bobPhase * 0.2
   }
 
   view.lastX = unit.x

@@ -269,7 +269,7 @@ export const ENEMY_UNITS: UnitDef[] = [
   e('boss_final', '终焉恶魔', 'tank', 0x991b1b, 800, 34, 0.9, 1.55, 1.25, 'enemy/Demon.glb', 'circle'),
 ]
 
-/** 英雄模式可选武将（当前仅宇航员） */
+/** 英雄模式可选武将 */
 export const HERO_CARDS: UnitDef[] = [
   {
     id: 'astronaut',
@@ -304,6 +304,23 @@ export const HERO_CARDS: UnitDef[] = [
     radius: 0.36,
     height: 1.05,
     model: 'Business Man.glb',
+    kind: 'hero',
+  },
+  {
+    id: 'beach_character',
+    name: '海滩旅人',
+    role: 'mage',
+    shape: 'diamond',
+    color: 0x38bdf8,
+    cost: 0,
+    maxHp: 95,
+    atk: 32,
+    attackInterval: 1.0,
+    range: 3.2,
+    moveSpeed: 2.7,
+    radius: 0.36,
+    height: 1.05,
+    model: 'Beach Character.glb',
     kind: 'hero',
   },
 ]
@@ -772,6 +789,8 @@ export const HERO_SKILLS = {
     maxLevel: 3,
     /** 瞄准/罩体半径（固定） */
     radius: 5.5,
+    /** 点选落点最大施法距离（世界单位） */
+    castRange: 10,
     duration: [5, 6, 7] as const,
     cooldown: 18,
     /** 半球竖直压扁（1=正半球）；底边贴地，只把顶压矮 */
@@ -829,7 +848,8 @@ export const BM_SKILLS = {
     /** 充能间隔（秒） */
     chargeInterval: [5, 4, 3, 2.5] as const,
     maxCharges: 3,
-    castRange: 9,
+    /** 点选落点最大施法距离（世界单位） */
+    castRange: 11,
   },
   e: {
     key: 'KeyE',
@@ -863,13 +883,92 @@ export const BM_SKILLS = {
   },
 } as const
 
+/** 海滩旅人：火球 / 引力 / 巨化 / 钻冲 */
+export const BEACH_SKILLS = {
+  regenPerSec: 4,
+  color: 0x38bdf8,
+  colorSoft: 0x7dd3fc,
+  colorDeep: 0x0369a1,
+  attackAcquireRange: 30,
+  rUnlockWave: 10,
+  q: {
+    key: 'KeyQ',
+    label: '火球',
+    maxLevel: 4,
+    damage: [35, 42, 50, 58] as const,
+    castRange: 9,
+    cooldown: [6, 5.5, 5, 4.5] as const,
+  },
+  w: {
+    key: 'KeyW',
+    label: '引力场',
+    maxLevel: 4,
+    radius: 3.5,
+    duration: 0.8,
+    /** 朝圆心吸引速度 */
+    pullSpeed: 5.5,
+    impactDamage: [18, 22, 26, 30] as const,
+    tickDamage: [6, 8, 10, 12] as const,
+    tickInterval: 0.2,
+    castRange: 8,
+    cooldown: [10, 9, 8, 7] as const,
+  },
+  e: {
+    key: 'KeyE',
+    label: '巨化',
+    maxLevel: 4,
+    passive: true as const,
+    hpPerLevel: 40,
+    /** 每级相对上一级的模型缩放倍率 */
+    scalePerLevel: 1.1,
+  },
+  r: {
+    key: 'KeyR',
+    label: '钻冲',
+    maxLevel: 3,
+    /** 点选施法距离（同引力场逻辑） */
+    castRange: 9,
+    /** 最小落点距离 */
+    minCastRange: 1.4,
+    /** 瞄准环锁定半径：环内随机最多 maxTargets 个敌人 */
+    lockRadius: 2.6,
+    maxTargets: 3,
+    /** 起跳后隐身 */
+    riseSec: 0.32,
+    jumpHeight: 1.85,
+    /** 隐身飞向下一目标 */
+    travelSec: 0.2,
+    /** 圆锥刺入 + 结算伤害 */
+    strikeSec: 0.26,
+    /** 结束后隐身回退到释放点再现身 */
+    returnSec: 0.32,
+    damage: [40, 55, 70] as const,
+    cooldown: 16,
+  },
+} as const
+
 export function isBusinessManHero(defId: string | undefined | null): boolean {
   return defId === 'business_man'
+}
+
+export function isBeachHero(defId: string | undefined | null): boolean {
+  return defId === 'beach_character'
+}
+
+export function isAstronautHero(defId: string | undefined | null): boolean {
+  return defId === 'astronaut'
+}
+
+/** 巨化：等级 → 模型缩放（Lv0=1，Lv1=1.1，Lv2=1.21…） */
+export function beachEScale(level: number): number {
+  if (level <= 0) return 1
+  return Math.pow(BEACH_SKILLS.e.scalePerLevel, level)
 }
 
 /** 当前英雄技能显示名 */
 export function heroSkillLabel(defId: string | null | undefined, skill: HeroSkillId): string {
   if (isBusinessManHero(defId)) return BM_SKILLS[skill].label
+  if (isBeachHero(defId)) return BEACH_SKILLS[skill].label
   return HERO_SKILLS[skill].label
 }
 

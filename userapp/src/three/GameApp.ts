@@ -11,6 +11,7 @@ import {
   HERO_BUFFS,
   HERO_BUFF_IDS,
   BM_SKILLS,
+  BEACH_SKILLS,
   heroSkillLabel,
   getUnitDef,
   isTurretDef,
@@ -52,7 +53,7 @@ import {
   type UnitView,
 } from './UnitView'
 import { FpsController } from './FpsController'
-import { createHeroAimRing, createHeroFanAim, createHeroCageMesh, type HeroCageHandle } from './heroCage'
+import { createHeroAimRing, createHeroFanAim, createHeroCastRangeRing, createHeroCageMesh, type HeroCageHandle } from './heroCage'
 import { createHeroLockOnMarker, type HeroLockOnHandle } from './heroLockOn'
 import { unitCollisionRadius } from '../core/unitCollision'
 import {
@@ -154,10 +155,15 @@ export class GameApp {
   private heroCageHandle: HeroCageHandle | null = null
   private heroAimRing: THREE.Group | null = null
   private heroFanAim: THREE.Group | null = null
+  private heroCastRangeRing: THREE.Group | null = null
   private heroLockOn: HeroLockOnHandle | null = null
   /** 商人火区地面特效 */
   private heroFireZoneMeshes = new Map<number, THREE.Group>()
   private heroWindZoneMesh: THREE.Group | null = null
+  /** 海滩钻冲：头前旋转圆锥（姿态锁定，避免每帧重算抖动） */
+  private beachDrillMeshes: THREE.Group[] = []
+  private beachDrillSpotMats: THREE.ShaderMaterial[] = []
+  private beachDrillSpinAcc = 0
   private heroFollow = false
   private heroCamOffset = new THREE.Vector3(0, 10.5, 13)
   private dragUid: string | null = null
@@ -201,6 +207,11 @@ export class GameApp {
   private crystalCameraActive = false
   /** 镜头平滑过渡（弧线路径 + 朝向插值） */
   private cameraAnimating = false
+  /** 街机风镜头震动剩余时间 / 振幅 */
+  private camShakeLeft = 0
+  private camShakeAmp = 0
+  /** 命中顿帧（超必杀 HIT STOP） */
+  private hitStopLeft = 0
   private camAnimDuration = 2
   private camAnimElapsed = 0
   private camPosFrom = new THREE.Vector3()
@@ -252,6 +263,12 @@ export class GameApp {
     shopAsideLabel: document.getElementById('shop-aside-label')!,
     shopTabHeroes: document.getElementById('shop-tab-heroes')!,
     shopTabTurrets: document.getElementById('shop-tab-turrets')!,
+    heroBuffModal: document.getElementById('hero-buff-modal')!,
+    heroBuffBackdrop: document.getElementById('hero-buff-backdrop')!,
+    heroBuffList: document.getElementById('hero-buff-list')!,
+    heroBuffGold: document.getElementById('hero-buff-gold')!,
+    heroBuffHint: document.getElementById('hero-buff-hint')!,
+    btnHeroBuffClose: document.getElementById('btn-hero-buff-close')!,
     loadoutBar: document.getElementById('loadout-bar')!,
     loadoutList: document.getElementById('loadout-list')!,
     backpackModal: document.getElementById('backpack-modal')!,
@@ -388,6 +405,8 @@ export class GameApp {
     this.scene.add(this.heroAimRing)
     this.heroFanAim = createHeroFanAim()
     this.scene.add(this.heroFanAim)
+    this.heroCastRangeRing = createHeroCastRangeRing()
+    this.scene.add(this.heroCastRangeRing)
 
     this.bindUi()
     this.shopPreview.bind(this.el.shopDetailCanvas)
@@ -674,6 +693,7 @@ export class GameApp {
     }
     if (this.heroAimRing) this.heroAimRing.visible = false
     if (this.heroFanAim) this.heroFanAim.visible = false
+    if (this.heroCastRangeRing) this.heroCastRangeRing.visible = false
     this.clearHeroZoneMeshes()
     this.hideHeroLockOn()
     this.syncHeroAttackPendingUi()
@@ -743,15 +763,69 @@ export class GameApp {
     return g
   }
 
+  /** 地面风向箭头（局部 +Z 为前进方向） */
+  private makeWindChevronMesh(scale: number, color: number, opacity: number): THREE.Mesh {
+    const shape = new THREE.Shape()
+    const w = 0.42 * scale
+    const h = 0.36 * scale
+    const thick = 0.12 * scale
+    shape.moveTo(0, h)
+    shape.lineTo(w, -h * 0.35)
+    shape.lineTo(w - thick * 0.9, -h * 0.55)
+    shape.lineTo(0, h * 0.15)
+    shape.lineTo(-(w - thick * 0.9), -h * 0.55)
+    shape.lineTo(-w, -h * 0.35)
+    shape.closePath()
+    const mesh = new THREE.Mesh(
+      new THREE.ShapeGeometry(shape),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    mesh.rotation.x = -Math.PI / 2
+    // Shape 原 +Y 贴地后朝 -Z，翻转到本地 +Z（与风区 dirGroup 前进方向一致）
+    mesh.rotation.z = Math.PI
+    mesh.name = 'windChevron'
+    return mesh
+  }
+
+  /** 竖直风带：绕 Y 的半透明薄片 */
+  private makeWindRibbonMesh(radius: number, height: number, color: number, opacity: number): THREE.Mesh {
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(radius * 1.55, height, 1, 1),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    mesh.name = 'windRibbon'
+    mesh.position.y = height * 0.45
+    return mesh
+  }
+
   private makeWindZoneMesh(radius: number): THREE.Group {
     const g = new THREE.Group()
     g.name = 'heroWindZone'
+    const soft = 0xa5f3fc
+    const deep = 0x22d3ee
+    const white = 0xe0f2fe
+
+    // 地面外环（硬边）
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(radius * 0.72, radius, 56),
+      new THREE.RingGeometry(radius * 0.82, radius, 64),
       new THREE.MeshBasicMaterial({
-        color: 0xa5f3fc,
+        color: soft,
         transparent: true,
-        opacity: 0.7,
+        opacity: 0.85,
         side: THREE.DoubleSide,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
@@ -760,12 +834,30 @@ export class GameApp {
     ring.rotation.x = -Math.PI / 2
     ring.position.y = 0.08
     ring.name = 'windRing'
-    const disc = new THREE.Mesh(
-      new THREE.CircleGeometry(radius * 0.7, 40),
+
+    // 内环反向转
+    const ringInner = new THREE.Mesh(
+      new THREE.RingGeometry(radius * 0.48, radius * 0.62, 56),
       new THREE.MeshBasicMaterial({
-        color: 0xe0f2fe,
+        color: deep,
         transparent: true,
-        opacity: 0.18,
+        opacity: 0.55,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    ringInner.rotation.x = -Math.PI / 2
+    ringInner.position.y = 0.09
+    ringInner.name = 'windRingInner'
+
+    // 地面盘光
+    const disc = new THREE.Mesh(
+      new THREE.CircleGeometry(radius * 0.8, 48),
+      new THREE.MeshBasicMaterial({
+        color: white,
+        transparent: true,
+        opacity: 0.22,
         side: THREE.DoubleSide,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
@@ -773,7 +865,94 @@ export class GameApp {
     )
     disc.rotation.x = -Math.PI / 2
     disc.position.y = 0.05
-    g.add(ring, disc)
+    disc.name = 'windDisc'
+
+    // 中心旋涡环柱
+    const swirlGroup = new THREE.Group()
+    swirlGroup.name = 'windSwirl'
+    for (let i = 0; i < 3; i++) {
+      const torus = new THREE.Mesh(
+        new THREE.TorusGeometry(radius * (0.35 + i * 0.18), 0.045, 6, 40, Math.PI * 1.65),
+        new THREE.MeshBasicMaterial({
+          color: i === 1 ? white : soft,
+          transparent: true,
+          opacity: 0.55 - i * 0.08,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      torus.position.y = 0.45 + i * 0.42
+      torus.rotation.x = Math.PI / 2.15 + i * 0.08
+      torus.rotation.z = (i * Math.PI * 2) / 3
+      torus.name = 'windSwirlArc'
+      torus.userData.spin = (i % 2 === 0 ? 1 : -1) * (1.6 + i * 0.4)
+      swirlGroup.add(torus)
+    }
+
+    // 竖直风带（绕身旋转）
+    const ribbonGroup = new THREE.Group()
+    ribbonGroup.name = 'windRibbons'
+    for (let i = 0; i < 4; i++) {
+      const ribbon = this.makeWindRibbonMesh(
+        radius * (0.55 + (i % 2) * 0.12),
+        1.6 + (i % 2) * 0.35,
+        i % 2 === 0 ? soft : deep,
+        0.18 + (i % 2) * 0.06,
+      )
+      ribbon.rotation.y = (i / 4) * Math.PI * 2
+      ribbon.userData.baseOpacity = (ribbon.material as THREE.MeshBasicMaterial).opacity
+      ribbonGroup.add(ribbon)
+    }
+
+    // 漂浮风絮（绕圈）
+    const wispGroup = new THREE.Group()
+    wispGroup.name = 'windWisps'
+    for (let i = 0; i < 10; i++) {
+      const wisp = new THREE.Mesh(
+        new THREE.SphereGeometry(0.06 + (i % 3) * 0.02, 6, 5),
+        new THREE.MeshBasicMaterial({
+          color: i % 2 === 0 ? white : soft,
+          transparent: true,
+          opacity: 0.7,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        }),
+      )
+      wisp.name = 'windWisp'
+      wisp.userData.phase = (i / 10) * Math.PI * 2
+      wisp.userData.orbitR = radius * (0.35 + (i % 5) * 0.1)
+      wisp.userData.baseY = 0.35 + (i % 4) * 0.28
+      wisp.userData.speed = 1.2 + (i % 3) * 0.35
+      wisp.userData.baseOpacity = 0.55 + (i % 3) * 0.1
+      wispGroup.add(wisp)
+    }
+
+    // 持续风向：箭头沿本地 +Z 滚动
+    const dirGroup = new THREE.Group()
+    dirGroup.name = 'windDir'
+    const lanes = [-0.42, 0, 0.42]
+    const rows = 4
+    const span = radius * 1.55
+    for (let row = 0; row < rows; row++) {
+      const baseZ = -span * 0.5 + (row / (rows - 1)) * span
+      for (let li = 0; li < lanes.length; li++) {
+        const lane = lanes[li]
+        const scale = li === 1 ? 0.95 : 0.68
+        const opacity = li === 1 ? 0.7 : 0.38
+        const chevron = this.makeWindChevronMesh(scale, li === 1 ? white : soft, opacity)
+        chevron.position.set(lane * radius * 0.5, 0.11, baseZ)
+        chevron.userData.baseZ = baseZ
+        chevron.userData.baseOpacity = opacity
+        dirGroup.add(chevron)
+      }
+    }
+    const tip = this.makeWindChevronMesh(1.2, 0xffffff, 0.85)
+    tip.name = 'windDirTip'
+    tip.position.set(0, 0.13, radius * 0.22)
+    tip.userData.baseOpacity = 0.85
+    dirGroup.add(tip)
+
+    g.add(ring, ringInner, disc, swirlGroup, ribbonGroup, wispGroup, dirGroup)
     return g
   }
 
@@ -836,14 +1015,99 @@ export class GameApp {
         this.scene.add(this.heroWindZoneMesh)
       }
       this.heroWindZoneMesh.position.set(wind.x, 0, wind.y)
-      const ring = this.heroWindZoneMesh.getObjectByName('windRing')
-      if (ring) ring.rotation.z = time * 1.8
       const fade = Math.min(1, wind.left / 0.8)
-      this.heroWindZoneMesh.traverse((o) => {
-        if (o instanceof THREE.Mesh && o.material && 'opacity' in o.material) {
-          const mat = o.material as THREE.MeshBasicMaterial
-          mat.opacity = (o.name === 'windRing' ? 0.7 : 0.18) * fade
+      const breathe = 0.88 + 0.12 * Math.sin(time * 5.5)
+
+      const ring = this.heroWindZoneMesh.getObjectByName('windRing')
+      if (ring) ring.rotation.z = time * 2.2
+      const ringInner = this.heroWindZoneMesh.getObjectByName('windRingInner')
+      if (ringInner) ringInner.rotation.z = -time * 1.6
+
+      const swirl = this.heroWindZoneMesh.getObjectByName('windSwirl')
+      if (swirl) {
+        for (const child of swirl.children) {
+          if (!(child instanceof THREE.Mesh)) continue
+          const spin = (child.userData.spin as number) ?? 1.5
+          child.rotation.z += spin * 0.016
+          child.rotation.y = time * spin * 0.35
+          const mat = child.material as THREE.MeshBasicMaterial
+          const baseOp = (child.userData.baseOpacity as number) ?? mat.opacity
+          if (child.userData.baseOpacity == null) child.userData.baseOpacity = mat.opacity
+          mat.opacity = baseOp * fade * breathe
         }
+      }
+
+      const ribbons = this.heroWindZoneMesh.getObjectByName('windRibbons')
+      if (ribbons) {
+        ribbons.rotation.y = time * 1.35
+        for (const child of ribbons.children) {
+          if (!(child instanceof THREE.Mesh)) continue
+          const mat = child.material as THREE.MeshBasicMaterial
+          const baseOp = (child.userData.baseOpacity as number) ?? 0.2
+          mat.opacity = baseOp * fade * breathe
+        }
+      }
+
+      const wisps = this.heroWindZoneMesh.getObjectByName('windWisps')
+      if (wisps) {
+        for (const child of wisps.children) {
+          if (!(child instanceof THREE.Mesh)) continue
+          const phase = (child.userData.phase as number) ?? 0
+          const orbitR = (child.userData.orbitR as number) ?? wind.radius * 0.5
+          const baseY = (child.userData.baseY as number) ?? 0.6
+          const speed = (child.userData.speed as number) ?? 1.4
+          const ang = phase + time * speed
+          child.position.set(Math.sin(ang) * orbitR, baseY + Math.sin(ang * 2.2) * 0.18, Math.cos(ang) * orbitR)
+          const mat = child.material as THREE.MeshBasicMaterial
+          const baseOp = (child.userData.baseOpacity as number) ?? 0.6
+          mat.opacity = baseOp * fade * (0.55 + 0.45 * Math.sin(ang * 3))
+        }
+      }
+
+      const dirLen = Math.hypot(wind.dirX, wind.dirY) || 1
+      const dirX = wind.dirX / dirLen
+      const dirY = wind.dirY / dirLen
+      const dirGroup = this.heroWindZoneMesh.getObjectByName('windDir')
+      if (dirGroup) {
+        dirGroup.rotation.y = Math.atan2(dirX, dirY)
+        const span = wind.radius * 1.55
+        const flow = ((time * 3.2) % span + span) % span
+        for (const child of dirGroup.children) {
+          if (!(child instanceof THREE.Mesh) || child.name === 'windDirTip') continue
+          const baseZ = (child.userData.baseZ as number) ?? 0
+          let z = baseZ + flow
+          z = ((((z + span * 0.5) % span) + span) % span) - span * 0.5
+          child.position.z = z
+          const edge = 1 - Math.min(1, Math.abs(z) / (span * 0.52))
+          const baseOp = (child.userData.baseOpacity as number) ?? 0.5
+          const mat = child.material as THREE.MeshBasicMaterial
+          mat.opacity = baseOp * fade * (0.35 + 0.65 * edge)
+        }
+        const tip = dirGroup.getObjectByName('windDirTip')
+        if (tip instanceof THREE.Mesh) {
+          tip.position.z = wind.radius * 0.2 + Math.sin(time * 7) * 0.1
+          const tipMat = tip.material as THREE.MeshBasicMaterial
+          const tipBase = (tip.userData.baseOpacity as number) ?? 0.85
+          tipMat.opacity = tipBase * fade * (0.65 + 0.35 * Math.sin(time * 9))
+        }
+      }
+
+      this.heroWindZoneMesh.traverse((o) => {
+        if (!(o instanceof THREE.Mesh) || !o.material || !('opacity' in o.material)) return
+        const name = o.name
+        if (
+          name === 'windChevron' ||
+          name === 'windDirTip' ||
+          name === 'windRibbon' ||
+          name === 'windWisp' ||
+          name === 'windSwirlArc'
+        ) {
+          return
+        }
+        const mat = o.material as THREE.MeshBasicMaterial
+        if (name === 'windRing') mat.opacity = 0.85 * fade * breathe
+        else if (name === 'windRingInner') mat.opacity = 0.55 * fade
+        else if (name === 'windDisc') mat.opacity = 0.22 * fade
       })
     }
   }
@@ -933,13 +1197,25 @@ export class GameApp {
       this.state.phase === 'combat' && (this.state.heroAimingR || this.state.heroAimingW)
     const bmFanAim = aiming && this.state.heroAimingR && this.state.isBusinessMan()
     const circleAim = aiming && !bmFanAim
+    // 点选落点：商人 W / 海滩 W·R / 宇航员 R
+    const pointCast =
+      aiming &&
+      ((this.state.heroAimingW && (this.state.isBusinessMan() || this.state.isBeach())) ||
+        (this.state.heroAimingR && !this.state.isBusinessMan()))
 
     if (this.heroAimRing) this.heroAimRing.visible = !!circleAim
     if (this.heroFanAim) this.heroFanAim.visible = !!bmFanAim
+    if (this.heroCastRangeRing) this.heroCastRangeRing.visible = !!pointCast
     if (!aiming) return
 
+    const hero = this.state.heroUnit
+    if (pointCast && this.heroCastRangeRing && hero && hero.hp > 0) {
+      const castRange = this.heroPointCastRange()
+      this.heroCastRangeRing.position.set(hero.x, 0, hero.y)
+      this.heroCastRangeRing.scale.setScalar(castRange / 10)
+    }
+
     if (bmFanAim && this.heroFanAim) {
-      const hero = this.state.heroUnit
       if (!hero || hero.hp <= 0) {
         this.heroFanAim.visible = false
         return
@@ -961,14 +1237,38 @@ export class GameApp {
 
     if (!this.heroAimRing || !circleAim) return
     if (this.raycaster.ray.intersectPlane(this.groundPlane, this.groundHit)) {
-      this.heroAimRing.position.set(this.groundHit.x, 0, this.groundHit.z)
+      let ax = this.groundHit.x
+      let az = this.groundHit.z
+      if (pointCast && hero && hero.hp > 0) {
+        const castRange = this.heroPointCastRange()
+        const dx = ax - hero.x
+        const dz = az - hero.y
+        const dist = Math.hypot(dx, dz)
+        if (dist > castRange && dist > 0.01) {
+          const s = castRange / dist
+          ax = hero.x + dx * s
+          az = hero.y + dz * s
+        }
+      }
+      this.heroAimRing.position.set(ax, 0, az)
     }
-    // 商人 W 用火区半径缩放瞄准环
+    // 瞄准环按技能半径缩放
     let scale = 1
     if (this.state.heroAimingW && this.state.isBusinessMan()) {
       scale = BM_SKILLS.w.zoneRadius / HERO_SKILLS.r.radius
+    } else if (this.state.heroAimingW && this.state.isBeach()) {
+      scale = BEACH_SKILLS.w.radius / HERO_SKILLS.r.radius
+    } else if (this.state.heroAimingR && this.state.isBeach()) {
+      scale = BEACH_SKILLS.r.lockRadius / HERO_SKILLS.r.radius
     }
     this.heroAimRing.scale.setScalar(scale)
+  }
+
+  private heroPointCastRange(): number {
+    if (this.state.heroAimingW && this.state.isBusinessMan()) return BM_SKILLS.w.castRange
+    if (this.state.heroAimingW && this.state.isBeach()) return BEACH_SKILLS.w.castRange
+    if (this.state.heroAimingR && this.state.isBeach()) return BEACH_SKILLS.r.castRange
+    return HERO_SKILLS.r.castRange
   }
 
   private updateHeroFollowCamera() {
@@ -1037,7 +1337,7 @@ export class GameApp {
   private tryHeroW() {
     if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
     if (this.isCombatIntroHolding()) return
-    if (this.state.isBusinessMan()) {
+    if (this.state.isBusinessMan() || this.state.isBeach()) {
       if (this.state.heroAimingW) {
         this.state.cancelHeroWAim()
       } else {
@@ -1067,6 +1367,28 @@ export class GameApp {
     if (this.state.heroAimingW) {
       this.state.cancelHeroWAim()
       this.syncHeroAimRing()
+    }
+    if (this.state.isBeach()) {
+      // 进行中不可取消；瞄准中再按取消瞄准
+      if (this.state.heroBeachR) {
+        this.state.cancelBeachRSkill()
+        if (this.state.message) this.showToast(this.state.message)
+        this.refreshHeroSkillBar()
+        this.syncHeroAttackPendingUi()
+        return
+      }
+      if (this.state.heroAimingR) {
+        this.state.cancelHeroRAim()
+      } else {
+        this.state.beginHeroRAim()
+        if (!this.state.heroAimingR && this.state.message) {
+          this.showToast(this.state.message)
+        }
+      }
+      this.syncHeroAimRing()
+      this.refreshHeroSkillBar()
+      this.syncHeroAttackPendingUi()
+      return
     }
     if (this.state.heroAimingR) {
       this.state.cancelHeroRAim()
@@ -1119,6 +1441,8 @@ export class GameApp {
       rCd,
       this.state.heroWCharges,
       this.state.isBusinessMan() ? 1 : 0,
+      this.state.isBeach() ? 1 : 0,
+      this.state.heroBeachR ? 1 : 0,
     ].join('|')
     if (sig === this.heroSkillBarSig) return
     this.heroSkillBarSig = sig
@@ -1158,7 +1482,11 @@ export class GameApp {
     }
     setCd('r', this.state.heroCdR)
 
-    const unlockWave = this.state.isBusinessMan() ? BM_SKILLS.rUnlockWave : HERO_SKILLS.rUnlockWave
+    const unlockWave = this.state.isBusinessMan()
+      ? BM_SKILLS.rUnlockWave
+      : this.state.isBeach()
+        ? BEACH_SKILLS.rUnlockWave
+        : HERO_SKILLS.rUnlockWave
     const skills = ['q', 'w', 'e', 'r'] as const
     for (const skill of skills) {
       const lv = this.state.heroSkillLevel(skill)
@@ -1182,21 +1510,22 @@ export class GameApp {
       )
       if (upBtn) {
         const cost = this.state.heroUpgradeCost(skill)
-        const rLocked = skill === 'r' && this.state.wave < unlockWave
-        const maxed = cost == null
-        upBtn.classList.toggle('is-max', maxed)
-        upBtn.classList.toggle('is-locked', rLocked)
-        const canShow = !maxed && !rLocked
-        upBtn.disabled = !canShow
-        upBtn.classList.toggle('is-poor', canShow && this.state.gold < (cost ?? Infinity))
+        const canUpgrade = this.state.canUpgradeHeroSkill(skill)
+        const affordable = canUpgrade && cost != null && this.state.gold >= cost
+        upBtn.classList.toggle('is-upgradable', affordable)
+        upBtn.disabled = !affordable
         const label = heroSkillLabel(this.state.heroUnit?.defId, skill)
-        if (canShow) {
+        if (affordable) {
           upBtn.title = `升级 ${label}（${cost} 金）`
           upBtn.textContent = '+'
-        } else if (rLocked) {
+        } else if (skill === 'r' && this.state.wave < unlockWave) {
           upBtn.title = `第 ${unlockWave} 波后可学大招`
-        } else {
+        } else if (cost == null) {
           upBtn.title = '已满级'
+        } else if (canUpgrade) {
+          upBtn.title = `升级 ${label}（需 ${cost} 金）`
+        } else {
+          upBtn.title = '不可升级'
         }
       }
     }
@@ -1209,6 +1538,9 @@ export class GameApp {
       if (this.state.isBusinessMan()) {
         ePassive.textContent =
           eLv > 0 ? `+${BM_SKILLS.e.healPerTick[eLv - 1]}/0.5s` : '—'
+      } else if (this.state.isBeach()) {
+        ePassive.textContent =
+          eLv > 0 ? `+${BEACH_SKILLS.e.hpPerLevel}HP` : '—'
       } else {
         ePassive.textContent =
           eLv > 0 ? `${Math.round(HERO_SKILLS.e.dodgeChance[eLv - 1] * 100)}%` : '—'
@@ -1216,7 +1548,7 @@ export class GameApp {
     }
 
     const rBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="r"]')
-    rBtn?.classList.toggle('is-aiming', this.state.heroAimingR)
+    rBtn?.classList.toggle('is-aiming', this.state.heroAimingR || !!this.state.heroBeachR)
     const wSkillBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="w"]')
     wSkillBtn?.classList.toggle('is-aiming', this.state.heroAimingW)
   }
@@ -1283,6 +1615,7 @@ export class GameApp {
     wrap.innerHTML = `
       <div class="unit-name">${opts.name}</div>
       <div class="hp-bar crystal-hp"><div class="hp-fill"></div></div>
+      <div class="crystal-shop-hint hidden">点击强化</div>
     `
     opts.onHpFill(wrap.querySelector('.hp-fill') as HTMLDivElement)
     const label = new CSS2DObject(wrap)
@@ -1316,6 +1649,11 @@ export class GameApp {
       this.crystalHpFill.style.width = `${ratio * 100}%`
       this.crystalHpFill.style.background =
         ratio > 0.35 ? '#22d3ee' : ratio > 0.15 ? '#fbbf24' : '#ef4444'
+      const hintEl = this.crystalHpFill.closest('.unit-label')?.querySelector('.crystal-shop-hint')
+      hintEl?.classList.toggle(
+        'hidden',
+        !(this.state.playMode === 'hero' && showPlayer && this.state.phase !== 'defeat'),
+      )
     }
 
     if (this.crystalZoneGroup) {
@@ -1691,6 +2029,8 @@ export class GameApp {
     )
     this.el.btnShopClose.addEventListener('click', () => this.closeShop())
     this.el.shopBackdrop.addEventListener('click', () => this.closeShop())
+    this.el.btnHeroBuffClose.addEventListener('click', () => this.closeHeroBuffPanel())
+    this.el.heroBuffBackdrop.addEventListener('click', () => this.closeHeroBuffPanel())
     this.el.btnBackpack.addEventListener('click', () => {
       this.hideCtxMenu()
       this.closeShop()
@@ -1755,35 +2095,66 @@ export class GameApp {
     )
   }
 
-  /** 英雄局内商店：增益货架（非兵卡） */
-  private isHeroBuffShopMode() {
-    return this.state.playMode === 'hero' && this.state.heroUid != null
+  private isHeroBuffPanelOpen() {
+    return !this.el.heroBuffModal.classList.contains('hidden')
   }
 
   private openShop() {
-    const heroBuff = this.isHeroBuffShopOpenable()
-    if (this.state.phase !== 'shop' && !heroBuff) return
+    if (this.state.playMode === 'hero') return
+    if (this.state.phase !== 'shop') return
     this.fps.uiBlocking = true
     if (this.fpsMode && this.state.fpsBuilding) this.fps.unlockPointer()
-    this.el.shopModal.classList.toggle('shop-hero-buff', heroBuff)
-    if (heroBuff) {
-      this.el.shopHint.textContent = '购买永久增益 · 攻速会加快攻击动作'
-      this.selectedHeroBuffId = this.selectedHeroBuffId ?? 'atk'
-      this.shopPreview.clear()
-    } else {
-      this.el.shopHint.textContent = '购入进编队 · 防御塔每波仅可上场 1 座'
-      this.state.refreshShopCatalog()
-      this.ensureShopSelection()
-      this.setShopQty(1)
-      prefetchModelThumbs(this.state.shop.map((o) => o.defId))
-    }
+    this.el.shopModal.classList.remove('shop-hero-buff')
+    this.el.shopHint.textContent = '购入进编队 · 防御塔每波仅可上场 1 座'
+    this.state.refreshShopCatalog()
+    this.ensureShopSelection()
+    this.setShopQty(1)
+    prefetchModelThumbs(this.state.shop.map((o) => o.defId))
     this.renderShopList()
     this.el.shopModal.classList.remove('hidden')
     this.el.shopModal.setAttribute('aria-hidden', 'false')
   }
 
+  private openHeroBuffPanel() {
+    if (!this.isHeroBuffShopOpenable()) return
+    this.selectedHeroBuffId = this.selectedHeroBuffId ?? 'atk'
+    this.renderHeroBuffPanel()
+    this.el.heroBuffModal.classList.remove('hidden')
+    this.el.heroBuffModal.setAttribute('aria-hidden', 'false')
+    sound.play('drop')
+  }
+
+  private closeHeroBuffPanel() {
+    this.el.heroBuffModal.classList.add('hidden')
+    this.el.heroBuffModal.setAttribute('aria-hidden', 'true')
+  }
+
+  private toggleHeroBuffPanel() {
+    if (this.isHeroBuffPanelOpen()) this.closeHeroBuffPanel()
+    else this.openHeroBuffPanel()
+  }
+
+  /** 点击己方水晶打开增益面板 */
+  private tryOpenHeroBuffFromCrystalClick(): boolean {
+    if (!this.isHeroBuffShopOpenable()) return false
+    if (!this.crystalRoot?.visible) return false
+    const hits = this.raycaster.intersectObject(this.crystalRoot, true)
+    if (hits.length > 0) {
+      this.toggleHeroBuffPanel()
+      return true
+    }
+    const gp = this.groundPointFromPointer()
+    if (!gp) return false
+    const c = HERO_ARENA.playerCrystal
+    if (Math.hypot(gp.x - c.x, gp.y - c.z) <= 1.55) {
+      this.toggleHeroBuffPanel()
+      return true
+    }
+    return false
+  }
+
   private setShopCategory(cat: 'heroes' | 'turrets') {
-    if (this.isHeroBuffShopMode()) return
+    if (this.state.playMode === 'hero') return
     if (this.shopCategory === cat) return
     this.shopCategory = cat
     this.selectedShopDefId = null
@@ -1812,6 +2183,7 @@ export class GameApp {
     this.el.shopModal.classList.remove('shop-hero-buff')
     this.el.shopModal.setAttribute('aria-hidden', 'true')
     this.shopPreview.clear()
+    this.closeHeroBuffPanel()
     this.syncFpsUiBlocking()
     if (!options?.skipRelock) this.restoreFpsPointerIfNeeded()
   }
@@ -1846,24 +2218,6 @@ export class GameApp {
 
   private updateShopBuyButton() {
     const btn = this.el.shopBuyBtn
-    if (this.isHeroBuffShopMode()) {
-      const buff = this.selectedHeroBuffId
-      if (!buff) {
-        btn.disabled = true
-        btn.textContent = '购买'
-        return
-      }
-      const cost = this.state.heroBuffCost(buff)
-      if (cost == null) {
-        btn.textContent = '已满级'
-        btn.disabled = true
-        return
-      }
-      btn.textContent = `购买 · ${cost} 金`
-      btn.disabled = this.state.gold < cost || !this.state.canBuyHeroBuff(buff)
-      return
-    }
-
     const defId = this.selectedShopDefId
     if (!defId) {
       btn.disabled = true
@@ -1885,20 +2239,6 @@ export class GameApp {
   }
 
   private buySelectedShop() {
-    if (this.isHeroBuffShopMode()) {
-      if (!this.selectedHeroBuffId) return
-      if (this.state.buyHeroBuff(this.selectedHeroBuffId)) {
-        sound.play('buy')
-        this.showToast(this.state.message)
-        this.refreshUi()
-        this.renderShopList()
-      } else {
-        this.showToast(this.state.message)
-        this.refreshHudOnly()
-        this.updateShopBuyButton()
-      }
-      return
-    }
     if (!this.selectedShopDefId) return
     const qty = this.shopQty
     if (this.state.buy(this.selectedShopDefId, qty)) {
@@ -1910,6 +2250,69 @@ export class GameApp {
     } else {
       this.refreshHudOnly()
       this.updateShopBuyButton()
+    }
+  }
+
+  private buyHeroBuffFromPanel(buff: HeroBuffId) {
+    if (this.state.buyHeroBuff(buff)) {
+      sound.play('buy')
+      this.showToast(this.state.message)
+      this.refreshUi()
+      this.renderHeroBuffPanel()
+    } else {
+      this.showToast(this.state.message)
+      this.refreshHudOnly()
+      this.renderHeroBuffPanel()
+    }
+  }
+
+  private heroBuffNextLine(buff: HeroBuffId, lv: number): string {
+    const def = HERO_BUFFS[buff]
+    if (lv >= def.maxLevel) return '已满级'
+    if (buff === 'atk') return `下级 +${HERO_BUFFS.atk.perLevel[lv]} 攻击`
+    if (buff === 'hp') return `下级 +${HERO_BUFFS.hp.perLevel[lv]} 生命`
+    return `下级攻速 ×${HERO_BUFFS.atkSpeed.mulAtLevel[lv].toFixed(2)}`
+  }
+
+  private renderHeroBuffPanel() {
+    this.el.heroBuffGold.textContent = String(this.state.gold)
+    this.el.heroBuffHint.textContent = '选择一项永久增益强化英雄 · 攻速会加快攻击动作'
+    this.el.heroBuffList.innerHTML = ''
+    const icons: Record<HeroBuffId, string> = { atk: '刃', hp: '体', atkSpeed: '迅' }
+    for (const id of HERO_BUFF_IDS) {
+      const def = HERO_BUFFS[id]
+      const lv = this.state.heroBuffLevel(id)
+      const cost = this.state.heroBuffCost(id)
+      const maxed = cost == null
+      const canBuy = !maxed && this.state.canBuyHeroBuff(id) && this.state.gold >= cost!
+      const poor = !maxed && this.state.gold < (cost ?? Infinity)
+      const accent = `#${def.color.toString(16).padStart(6, '0')}`
+      const fillPct = Math.round((lv / def.maxLevel) * 100)
+      const card = document.createElement('article')
+      card.className = 'hero-buff-card' + (maxed ? ' is-max' : '')
+      card.style.setProperty('--buff-accent', accent)
+      card.setAttribute('role', 'listitem')
+      card.innerHTML = `
+        <div class="hero-buff-card-top">
+          <span class="hero-buff-icon">${icons[id]}</span>
+          <div class="hero-buff-card-title">
+            <strong>${def.label}</strong>
+            <small>${def.tag}</small>
+          </div>
+        </div>
+        <div class="hero-buff-lv">
+          <div class="hero-buff-lv-row"><span>等级</span><span>Lv${lv}/${def.maxLevel}</span></div>
+          <div class="hero-buff-lv-track"><div class="hero-buff-lv-fill" style="width:${fillPct}%"></div></div>
+        </div>
+        <p class="hero-buff-card-desc">${def.desc}</p>
+        <div class="hero-buff-card-next">${this.heroBuffNextLine(id, lv)}</div>
+        <button type="button" class="hero-buff-buy${poor ? ' is-poor' : ''}" data-buff="${id}" ${
+          maxed || !canBuy ? 'disabled' : ''
+        }>${maxed ? '已满级' : poor ? `金币不足 · ${cost}` : `购买 · ${cost} 金`}</button>
+      `
+      const buyBtn = card.querySelector<HTMLButtonElement>('.hero-buff-buy')
+      buyBtn?.addEventListener('click', () => this.buyHeroBuffFromPanel(id))
+      this.el.heroBuffList.appendChild(card)
     }
   }
 
@@ -1934,11 +2337,6 @@ export class GameApp {
 
   private selectShopDef(defId: string) {
     this.selectedShopDefId = defId
-    this.renderShopList()
-  }
-
-  private selectHeroBuff(buff: HeroBuffId) {
-    this.selectedHeroBuffId = buff
     this.renderShopList()
   }
 
@@ -2117,6 +2515,10 @@ export class GameApp {
       return
     }
     if (e.code === 'Escape') {
+      if (this.isHeroBuffPanelOpen()) {
+        this.closeHeroBuffPanel()
+        return
+      }
       if (this.state.playMode === 'hero' && (this.state.heroAimingR || this.state.heroAimingW)) {
         this.state.cancelHeroRAim()
         this.state.cancelHeroWAim()
@@ -2220,10 +2622,9 @@ export class GameApp {
       }
     }
     if (this.isHeroBuffShopOpenable() && e.code === 'KeyN') {
+      // 英雄模式改由点击水晶打开增益面板
       e.preventDefault()
-      this.hideCtxMenu()
-      if (!this.el.shopModal.classList.contains('hidden')) this.closeShop()
-      else this.openShop()
+      this.showToast('点击己方水晶可购买增益')
       return
     }
     if (e.code === 'KeyM') {
@@ -2954,11 +3355,11 @@ export class GameApp {
 
     if (
       this.state.playMode === 'hero' &&
-      this.state.phase === 'combat' &&
+      (this.state.phase === 'combat' || this.state.phase === 'victory') &&
       !this.isCombatIntroHolding()
     ) {
       // A 键待命：左键点敌人锁定；点地则索敌最近目标
-      if (this.state.heroAttackPending) {
+      if (this.state.phase === 'combat' && this.state.heroAttackPending) {
         const gp = this.groundPointFromPointer()
         if (gp) {
           const enemyUid = this.pickEnemyNear(gp.x, gp.y)
@@ -2995,7 +3396,7 @@ export class GameApp {
         return
       }
 
-      if (this.state.heroAimingW) {
+      if (this.state.phase === 'combat' && this.state.heroAimingW) {
         const gp = this.groundPointFromPointer()
         if (gp) {
           const events = this.state.confirmHeroW(gp.x, gp.y)
@@ -3012,7 +3413,7 @@ export class GameApp {
         return
       }
 
-      if (this.state.heroAimingR) {
+      if (this.state.phase === 'combat' && this.state.heroAimingR) {
         const gp = this.groundPointFromPointer()
         if (gp) {
           const events = this.state.confirmHeroR(gp.x, gp.y)
@@ -3028,6 +3429,9 @@ export class GameApp {
         }
         return
       }
+
+      // 点击己方水晶 → 增益面板
+      if (this.tryOpenHeroBuffFromCrystalClick()) return
     }
 
     if (this.state.phase !== 'shop') return
@@ -3366,10 +3770,6 @@ export class GameApp {
       prep && this.state.playMode === 'hero' && this.state.heroUid == null
     const gunnerBuilding = gunnerPrep && this.state.fpsBuilding && this.fpsMode
     const showPrepChrome = legionPrep || gunnerPrep
-    const heroRun =
-      this.state.playMode === 'hero' &&
-      this.state.heroUid != null &&
-      (this.state.phase === 'combat' || this.state.phase === 'victory')
 
     this.syncPlacementGridVisibility()
     this.syncOrbitMouseButtons()
@@ -3397,9 +3797,9 @@ export class GameApp {
 
     this.el.btnFight.style.display =
       legionPrep || gunnerBuilding ? 'inline-flex' : 'none'
-    this.el.btnShop.style.display = showPrepChrome || heroRun ? 'inline-flex' : 'none'
+    this.el.btnShop.style.display = showPrepChrome ? 'inline-flex' : 'none'
     this.el.btnBackpack.style.display = showPrepChrome ? 'inline-flex' : 'none'
-    this.el.btnShop.classList.toggle('hidden', !(showPrepChrome || heroRun))
+    this.el.btnShop.classList.toggle('hidden', !showPrepChrome)
     this.el.btnBackpack.classList.toggle('hidden', !showPrepChrome)
     this.el.btnRestart.style.display = 'none'
 
@@ -3424,6 +3824,7 @@ export class GameApp {
       this.setDeployCamera(false)
       if (atMenu || this.state.phase === 'defeat' || heroPick) {
         this.closeShop()
+        this.closeHeroBuffPanel()
         this.closeBackpack()
       }
     } else if (!prep) {
@@ -3444,43 +3845,11 @@ export class GameApp {
       this.renderConfigPanel()
     }
     if (!this.el.shopModal.classList.contains('hidden')) this.renderShopList()
+    if (this.isHeroBuffPanelOpen()) this.renderHeroBuffPanel()
   }
 
   private renderShopList() {
     this.el.shop.innerHTML = ''
-
-    if (this.isHeroBuffShopMode()) {
-      this.el.shopTabHeroes.classList.remove('active')
-      this.el.shopTabTurrets.classList.remove('active')
-      this.el.shopAsideLabel.textContent = '增益一览'
-      if (!this.selectedHeroBuffId || !HERO_BUFF_IDS.includes(this.selectedHeroBuffId)) {
-        this.selectedHeroBuffId = 'atk'
-      }
-      for (const id of HERO_BUFF_IDS) {
-        const def = HERO_BUFFS[id]
-        const lv = this.state.heroBuffLevel(id)
-        const cost = this.state.heroBuffCost(id)
-        const accent = `#${def.color.toString(16).padStart(6, '0')}`
-        const item = document.createElement('button')
-        item.type = 'button'
-        item.className =
-          'shop-side-item' + (this.selectedHeroBuffId === id ? ' selected' : '')
-        item.style.setProperty('--accent', accent)
-        item.innerHTML = `
-          <span class="shape-dot" style="background:var(--accent)"></span>
-          <span class="shop-side-copy">
-            <strong>${def.label}</strong>
-            <small>Lv${lv}/${def.maxLevel} · ${def.tag}</small>
-          </span>
-          <span class="shop-side-cost">${cost ?? 'MAX'}</span>
-        `
-        item.addEventListener('click', () => this.selectHeroBuff(id))
-        this.el.shop.appendChild(item)
-      }
-      this.renderShopDetail()
-      return
-    }
-
     this.ensureShopSelection()
 
     this.el.shopTabHeroes.classList.toggle('active', this.shopCategory === 'heroes')
@@ -3512,45 +3881,6 @@ export class GameApp {
   }
 
   private renderShopDetail() {
-    if (this.isHeroBuffShopMode()) {
-      const buff = this.selectedHeroBuffId
-      if (!buff) {
-        this.el.shopDetailName.textContent = '—'
-        this.el.shopDetailRole.textContent = '—'
-        this.el.shopDetailMeta.innerHTML = ''
-        this.el.shopDetailDesc.textContent = '选择一项增益'
-        this.shopPreview.clear()
-        this.updateShopBuyButton()
-        return
-      }
-      const def = HERO_BUFFS[buff]
-      const lv = this.state.heroBuffLevel(buff)
-      const accent = `#${def.color.toString(16).padStart(6, '0')}`
-      this.el.shopDetailCanvas.parentElement?.style.setProperty('--accent', accent)
-      this.shopPreview.clear()
-      this.el.shopDetailName.textContent = def.label
-      this.el.shopDetailRole.textContent = def.tag
-      const hero = this.state.heroUnit
-      let nextLine = '已满级'
-      if (buff === 'atk' && lv < def.maxLevel) {
-        nextLine = `下级 +${HERO_BUFFS.atk.perLevel[lv]} 攻击`
-      } else if (buff === 'hp' && lv < def.maxLevel) {
-        nextLine = `下级 +${HERO_BUFFS.hp.perLevel[lv]} 生命`
-      } else if (buff === 'atkSpeed' && lv < def.maxLevel) {
-        nextLine = `下级攻速 ×${HERO_BUFFS.atkSpeed.mulAtLevel[lv].toFixed(2)}`
-      }
-      this.el.shopDetailMeta.innerHTML = `
-        <span class="shop-stat"><em>等级</em><b>${lv}/${def.maxLevel}</b></span>
-        <span class="shop-stat"><em>当前攻击</em><b>${hero?.atk ?? '—'}</b></span>
-        <span class="shop-stat"><em>当前生命</em><b>${hero ? `${Math.ceil(hero.hp)}/${hero.maxHp}` : '—'}</b></span>
-        <span class="shop-stat"><em>攻速</em><b>×${this.state.heroAttackSpeedMul().toFixed(2)}</b></span>
-        <span class="shop-stat"><em>下级</em><b>${nextLine}</b></span>
-      `
-      this.el.shopDetailDesc.textContent = def.desc
-      this.updateShopBuyButton()
-      return
-    }
-
     const defId = this.selectedShopDefId
     if (!defId) {
       this.el.shopDetailName.textContent = '—'
@@ -4069,6 +4399,7 @@ export class GameApp {
           ev.style,
           ev.fromH,
           ev.toH,
+          ev.duration,
         )
         this.triggerAttackAnimNear(ev.fromX, ev.fromY)
       } else if (ev.type === 'healPulse') {
@@ -4101,12 +4432,267 @@ export class GameApp {
         }
         if (ev.skillId === 'hero_r') {
           this.playHeroInteractAnim()
+          this.triggerCamShake(0.24, 0.3)
+          this.hitStopLeft = Math.max(this.hitStopLeft, 0.06)
+          sound.play('fight')
+        }
+        if (ev.skillId === 'hero_r_end') {
+          this.triggerCamShake(0.14, 0.2)
+          sound.play('drop')
         }
         if (ev.skillId === 'hero_bm_r' || ev.skillId === 'hero_bm_w') {
           // 商人施法：短 Interact
           this.playHeroInteractAnim()
         }
+        if (ev.skillId === 'hero_beach_w' || ev.skillId === 'hero_beach_q') {
+          this.playHeroInteractAnim()
+        }
+        if (ev.skillId === 'hero_beach_r_start') {
+          this.playHeroInteractAnim()
+          this.triggerCamShake(0.22, 0.28)
+          sound.play('fight')
+        }
+        if (ev.skillId === 'hero_beach_r_vanish') {
+          this.triggerCamShake(0.1, 0.12)
+          sound.play('drop')
+        }
+        if (ev.skillId === 'hero_beach_r_strike') {
+          this.triggerCamShake(0.28, 0.16)
+          this.hitStopLeft = Math.max(this.hitStopLeft, 0.055)
+          sound.play('hit')
+        }
+        if (ev.skillId === 'hero_beach_r_end') {
+          this.clearBeachDrill()
+          this.triggerCamShake(0.18, 0.22)
+          sound.play('drop')
+        }
       }
+    }
+  }
+
+  private triggerCamShake(amp: number, duration: number) {
+    this.camShakeAmp = Math.max(this.camShakeAmp, amp)
+    this.camShakeLeft = Math.max(this.camShakeLeft, duration)
+  }
+
+  private applyCamShake() {
+    if (this.camShakeLeft <= 0 || this.camShakeAmp <= 0) return
+    const falloff = Math.min(1, this.camShakeLeft / 0.18)
+    const a = this.camShakeAmp * falloff
+    this.camera.position.x += (Math.random() - 0.5) * 2 * a
+    this.camera.position.y += (Math.random() - 0.5) * 1.2 * a
+    this.camera.position.z += (Math.random() - 0.5) * 2 * a
+  }
+
+  /** 圆锥表面：沿高轴流动的大方块斑点 */
+  private createBeachDrillSpotMaterial(baseColor: number, spotColor: number): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uBase: { value: new THREE.Color(baseColor) },
+        uSpot: { value: new THREE.Color(spotColor) },
+        uOpacity: { value: 0.9 },
+      },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform vec3 uBase;
+        uniform vec3 uSpot;
+        uniform float uOpacity;
+        varying vec2 vUv;
+
+        float hash21(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+        }
+
+        void main() {
+          // 沿圆锥高（v）向上流动，周向略慢滚
+          float flowV = uTime * 1.35;
+          float flowU = uTime * 0.35;
+          // 大斑点格子
+          float cellsU = 5.0;
+          float cellsV = 4.0;
+          vec2 cell = floor(vec2(vUv.x * cellsU + flowU, vUv.y * cellsV - flowV));
+          float n = hash21(cell);
+          // 稀疏大方块
+          float spot = step(0.62, n);
+          // 块内硬边（方块感）
+          vec2 f = fract(vec2(vUv.x * cellsU + flowU, vUv.y * cellsV - flowV));
+          float inset = step(0.12, f.x) * step(f.x, 0.88) * step(0.12, f.y) * step(f.y, 0.88);
+          spot *= inset;
+
+          // 第二层更大、更慢的斑
+          vec2 cell2 = floor(vec2(vUv.x * 3.0 - flowU * 0.5, vUv.y * 2.5 - flowV * 0.55));
+          float n2 = hash21(cell2 + 19.0);
+          float spot2 = step(0.72, n2);
+          vec2 f2 = fract(vec2(vUv.x * 3.0 - flowU * 0.5, vUv.y * 2.5 - flowV * 0.55));
+          spot2 *= step(0.18, f2.x) * step(f2.x, 0.82) * step(0.18, f2.y) * step(f2.y, 0.82);
+
+          float mask = max(spot, spot2 * 0.85);
+          vec3 col = mix(uBase, uSpot, mask);
+          float alpha = uOpacity * (0.35 + 0.65 * mask);
+          // 尖端略淡
+          alpha *= smoothstep(0.02, 0.18, vUv.y) * smoothstep(1.0, 0.82, vUv.y);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    })
+  }
+
+  private createBeachDrillGroup(): THREE.Group {
+    const g = new THREE.Group()
+    g.name = 'beachDrill'
+
+    const spin = new THREE.Group()
+    spin.name = 'drillSpin'
+    g.add(spin)
+
+    const bodyMat = this.createBeachDrillSpotMaterial(BEACH_SKILLS.colorSoft, 0xe0f2fe)
+    const tipMat = this.createBeachDrillSpotMaterial(0xffffff, BEACH_SKILLS.color)
+    tipMat.uniforms.uOpacity.value = 0.95
+    this.beachDrillSpotMats.push(bodyMat, tipMat)
+
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(0.55, 1.55, 22, 1, true), bodyMat)
+    cone.position.y = 0.78
+    cone.name = 'drillCone'
+    spin.add(cone)
+
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.55, 14, 1, true), tipMat)
+    tip.position.y = 1.55
+    tip.name = 'drillTip'
+    spin.add(tip)
+
+    const base = new THREE.Mesh(
+      new THREE.CircleGeometry(0.55, 22),
+      new THREE.MeshBasicMaterial({
+        color: BEACH_SKILLS.color,
+        transparent: true,
+        opacity: 0.4,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      }),
+    )
+    base.rotation.x = -Math.PI / 2
+    base.position.y = 0
+    base.name = 'drillBase'
+    g.add(base)
+
+    g.userData.tipLocalY = 1.55 + 0.55 / 2
+    this.scene.add(g)
+    return g
+  }
+
+  private ensureBeachDrills(count: number) {
+    while (this.beachDrillMeshes.length < count) {
+      this.beachDrillMeshes.push(this.createBeachDrillGroup())
+    }
+    for (let i = 0; i < this.beachDrillMeshes.length; i++) {
+      const drill = this.beachDrillMeshes[i]!
+      drill.visible = i < count
+      if (i < count && drill.parent !== this.scene) this.scene.add(drill)
+    }
+  }
+
+  private clearBeachDrill() {
+    for (const drill of this.beachDrillMeshes) {
+      drill.removeFromParent()
+      drill.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          o.geometry.dispose()
+          const m = o.material
+          if (Array.isArray(m)) m.forEach((x) => x.dispose())
+          else m.dispose()
+        }
+      })
+    }
+    this.beachDrillMeshes = []
+    this.beachDrillSpotMats = []
+    this.beachDrillSpinAcc = 0
+  }
+
+  /** 标记圆锥跟随敌人；命中后刺入收束（英雄隐身，无光束） */
+  private syncBeachDrill(dt: number) {
+    const st = this.state.heroBeachR
+    const hero = this.state.heroUnit
+    if (!st || !hero || this.state.playMode !== 'hero') {
+      this.clearBeachDrill()
+      return
+    }
+
+    // —— 圆锥：每个未收束标记一个 ——
+    const activeMarks = st.marks.filter((m) => m.pierceT < 1)
+    this.ensureBeachDrills(activeMarks.length)
+
+    const heroScale = hero.visualScale ?? 1
+    this.beachDrillSpinAcc += dt * 12
+
+    let drillIdx = 0
+    for (const mark of st.marks) {
+      if (mark.pierceT >= 1) continue
+      const drill = this.beachDrillMeshes[drillIdx++]
+      if (!drill) continue
+
+      const foe = this.state.enemyUnits.find((e) => e.uid === mark.uid)
+      // 死亡跳过：隐藏圆锥
+      if (!foe || foe.hp <= 0) {
+        drill.visible = false
+        continue
+      }
+      drill.visible = true
+
+      let pierceScale = 1
+      let tipInset = 0
+      if (mark.pierceT >= 0) {
+        // 刺向体内：沿 tip 方向推进并收束
+        const p = Math.min(1, mark.pierceT)
+        pierceScale = 1 - p * 0.92
+        tipInset = p * 1.15
+      }
+
+      const scale = heroScale * 0.95 * Math.max(0.08, pierceScale)
+      drill.scale.setScalar(scale)
+
+      const tipDir = new THREE.Vector3(mark.aimDx, mark.aimDy, mark.aimDz)
+      if (tipDir.lengthSq() < 0.0001) tipDir.set(0, -1, 0)
+      else tipDir.normalize()
+
+      const yAxis = new THREE.Vector3(0, 1, 0)
+      if (Math.abs(tipDir.dot(yAxis)) > 0.999) {
+        drill.quaternion.setFromAxisAngle(new THREE.Vector3(1, 0, 0), tipDir.y > 0 ? 0 : Math.PI)
+      } else {
+        drill.quaternion.setFromUnitVectors(yAxis, tipDir)
+      }
+
+      const tipLocalY = (drill.userData.tipLocalY as number) || 1.825
+      const tipOffset = new THREE.Vector3(0, tipLocalY, 0)
+        .applyQuaternion(drill.quaternion)
+        .multiplyScalar(scale)
+      // 未命中：锥尖贴在敌人胸口上方；刺入时沿 tipDir 推进
+      const baseY = 0.85
+      const inset = tipDir.clone().multiplyScalar(tipInset)
+      drill.position.set(
+        foe.x - tipOffset.x + inset.x,
+        baseY - tipOffset.y + inset.y,
+        foe.y - tipOffset.z + inset.z,
+      )
+
+      const spinPivot = drill.getObjectByName('drillSpin')
+      if (spinPivot) spinPivot.rotation.y = this.beachDrillSpinAcc
+    }
+
+    for (const mat of this.beachDrillSpotMats) {
+      mat.uniforms.uTime.value += dt
     }
   }
 
@@ -4168,9 +4754,14 @@ export class GameApp {
 
   private animate = () => {
     requestAnimationFrame(this.animate)
-    const dt = Math.min(this.clock.getDelta(), 0.05)
+    const rawDt = Math.min(this.clock.getDelta(), 0.05)
+    this.hitSoundCooldown = Math.max(0, this.hitSoundCooldown - rawDt)
+    if (this.hitStopLeft > 0) this.hitStopLeft = Math.max(0, this.hitStopLeft - rawDt)
+    if (this.camShakeLeft > 0) this.camShakeLeft = Math.max(0, this.camShakeLeft - rawDt)
+    // 顿帧：战斗模拟几乎冻结，特效/镜头仍用 rawDt
+    const dt = this.hitStopLeft > 0 ? rawDt * 0.08 : rawDt
+    const fxDt = rawDt
     const t = this.clock.elapsedTime
-    this.hitSoundCooldown = Math.max(0, this.hitSoundCooldown - dt)
 
     const prevPhase = this.state.phase
     const holdingIntro = this.isCombatIntroHolding()
@@ -4316,12 +4907,14 @@ export class GameApp {
       }
     }
     this.syncHeroZoneVisuals(t)
+    this.syncBeachDrill(fxDt)
     if (this.state.playMode === 'hero') {
       this.syncHeroAimRing()
       this.syncHeroLockOn(t, dt)
       if (this.state.phase === 'combat') this.refreshHeroSkillBar()
     } else {
       this.hideHeroLockOn()
+      this.clearBeachDrill()
     }
 
     this.tickWaveEndFlow(dt)
@@ -4329,8 +4922,8 @@ export class GameApp {
     this.tickPlacementLayerFade(dt)
 
     this.arenaDecor?.update(t)
-    this.fx.update(dt)
-    this.dmgFloat.update(dt)
+    this.fx.update(fxDt)
+    this.dmgFloat.update(fxDt)
 
     if (!this.el.shopModal.classList.contains('hidden')) {
       this.shopPreview.update(dt)
@@ -4373,6 +4966,8 @@ export class GameApp {
     } else {
       this.controls.update()
     }
+
+    this.applyCamShake()
 
     this.renderer.render(this.scene, this.camera)
     this.labelRenderer.render(this.scene, this.camera)
