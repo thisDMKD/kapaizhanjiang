@@ -283,6 +283,8 @@ export class FpsController {
     this.camera.fov = this.savedFov
     this.camera.near = 0.1
     this.camera.up.set(0, 1, 0)
+    // 恢复默认欧拉顺序，避免 OrbitControls 沿用 FPS 的 YXZ 导致朝向异常
+    this.camera.rotation.order = 'XYZ'
     this.camera.updateProjectionMatrix()
     this.unlockPointer()
   }

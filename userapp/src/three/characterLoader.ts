@@ -144,15 +144,24 @@ export type CharacterHandle = {
   /** 调整当前动作播放速率（跑步加速等） */
   setTimeScale: (scale: number) => void
   update: (dt: number) => void
+  dispose: () => void
   current: string | null
+}
+
+function clipNameKey(name: string): string {
+  const lower = name.toLowerCase()
+  const bar = lower.lastIndexOf('|')
+  return bar >= 0 ? lower.slice(bar + 1) : lower
 }
 
 function findClip(anims: THREE.AnimationClip[], hint: string): THREE.AnimationClip | undefined {
   const lower = hint.toLowerCase()
-  return (
-    anims.find((a) => a.name.toLowerCase() === lower) ||
-    anims.find((a) => a.name.toLowerCase().includes(lower))
-  )
+  // 精确段名匹配（避免 Die 误匹配 Death、Run 误匹配 Run_Left）
+  const exact = anims.find((a) => clipNameKey(a.name) === lower)
+  if (exact) return exact
+  // 短 hint（如 die）禁止模糊包含，防止串到 Death
+  if (lower.length <= 3) return undefined
+  return anims.find((a) => clipNameKey(a.name).includes(lower))
 }
 
 /**
@@ -164,17 +173,26 @@ export async function loadCharacterInstance(
 ): Promise<CharacterHandle> {
   const proto = await getProto(file, targetHeight)
   const cloned = cloneSkinned(proto.template)
+  // 确保蒙皮绑定指向本实例骨骼（避免同模型死亡动画串到其他单位）
+  cloned.traverse((obj) => {
+    const mesh = obj as THREE.SkinnedMesh
+    if (!mesh.isSkinnedMesh || !mesh.skeleton) return
+    mesh.bind(mesh.skeleton, mesh.bindMatrix)
+  })
   const root = new THREE.Group()
   root.name = 'characterInstance'
   root.add(cloned)
 
   const mixer = new THREE.AnimationMixer(cloned)
   const actions = new Map<string, THREE.AnimationAction>()
-  for (const clip of proto.animations) {
+  // 每实例克隆 clip，避免多 Mixer 共享同一 AnimationClip 时的状态串扰
+  for (const src of proto.animations) {
+    const clip = src.clone()
     actions.set(clip.name, mixer.clipAction(clip))
   }
 
   let current: string | null = null
+  let disposed = false
 
   const resolveClip = (nameSubstring: string): THREE.AnimationClip | undefined => {
     const key = nameSubstring.toLowerCase()
@@ -183,13 +201,17 @@ export async function loadCharacterInstance(
       idle: ['Idle', 'Idle_Gun', 'Flying_Idle'],
       run: ['Run', 'Walk', 'Fast_Flying'],
       walk: ['Walk', 'Run', 'Fast_Flying'],
+      run_left: ['Run_Left'],
+      run_right: ['Run_Right'],
+      run_back: ['Run_Back'],
+      run_shoot: ['Run_Shoot', 'Run'],
       /** 枪兵射击 / 敌军近战攻击 */
       attack: ['Gun_Shoot', 'Sword_Slash', 'Punch', 'Punch_Left', 'Bite_Front', 'Headbutt', 'Weapon'],
       sword: ['Sword_Slash', 'Punch_Left', 'Punch_Right', 'Punch', 'Kick_Left'],
       interact: ['Interact', 'Punch_Left', 'Wave', 'Idle_Gun'],
       gun_shoot: ['Gun_Shoot', 'Punch', 'Bite_Front', 'Headbutt', 'Weapon', 'Sword_Slash'],
       hit: ['HitRecieve', 'HitRecieve_2', 'HitReact'],
-      death: ['Death', 'Die', 'Dying', 'Dead'],
+      death: ['Death', 'Dying', 'Dead'],
       roll: ['Roll', 'Dodge', 'Dive', 'Jump'],
       /** 英雄近战连招（精确优先） */
       kick_left: ['Kick_Left'],
@@ -199,15 +221,18 @@ export async function loadCharacterInstance(
     }
     const hints = aliases[key] ?? [nameSubstring]
     for (const h of hints) {
-      const clip = findClip(proto.animations, h)
-      if (clip) return clip
+      const found = findClip(proto.animations, h)
+      if (found && actions.has(found.name)) return actions.get(found.name)!.getClip()
     }
     // 死亡切忌误播 Idle
     if (key === 'death') return undefined
-    return proto.animations[0]
+    const fallbackName = proto.animations[0]?.name
+    if (fallbackName && actions.has(fallbackName)) return actions.get(fallbackName)!.getClip()
+    return undefined
   }
 
   const play = (nameSubstring: string, fadeSeconds = 0.2, opts?: CharacterPlayOpts): number => {
+    if (disposed) return 0
     const clip = resolveClip(nameSubstring)
     if (!clip) return 0
     if (current === clip.name && !opts?.force && !opts?.once) return clip.duration
@@ -215,6 +240,11 @@ export async function loadCharacterInstance(
     if (!next) return 0
 
     const once = !!opts?.once
+    const isDeath = nameSubstring.toLowerCase() === 'death' || /death|dying|dead/i.test(clip.name)
+    if (isDeath) {
+      mixer.stopAllAction()
+      current = null
+    }
     next.reset()
     next.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, once ? 1 : Infinity)
     next.clampWhenFinished = once
@@ -223,7 +253,7 @@ export async function loadCharacterInstance(
       scale = clip.duration / opts.matchDuration
     }
     next.timeScale = scale
-    next.setEffectiveWeight(1).fadeIn(fadeSeconds).play()
+    next.setEffectiveWeight(1).fadeIn(isDeath ? 0 : fadeSeconds).play()
     if (current && current !== clip.name) {
       const prev = actions.get(current)
       prev?.fadeOut(fadeSeconds)
@@ -255,7 +285,13 @@ export async function loadCharacterInstance(
       if (a) a.timeScale = scale
     },
     update: (dt: number) => {
-      mixer.update(dt)
+      if (!disposed) mixer.update(dt)
+    },
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      mixer.stopAllAction()
+      mixer.uncacheRoot(cloned)
     },
     current: null,
   }

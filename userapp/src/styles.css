@@ -3079,8 +3079,10 @@ body.fuse-lock #fuse-overlay {
 
 .home-modes {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: 1fr 1fr;
   gap: 14px;
+  max-width: 640px;
+  margin-inline: auto;
 }
 
 @media (max-width: 900px) {
@@ -3815,6 +3817,15 @@ html.gfx-hide-unit-names .unit-name {
   border-color: rgba(56, 189, 248, 0.55);
 }
 
+.home-mode-card:nth-child(4) .home-mode-tag {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.14);
+}
+
+.home-mode-card:nth-child(4):hover {
+  border-color: rgba(251, 191, 36, 0.55);
+}
+
 .hero-pick {
   position: absolute;
   inset: 0;
@@ -3914,6 +3925,100 @@ html.gfx-hide-unit-names .unit-name {
 
 .hero-pick-back:hover {
   color: #e2e8f0;
+}
+
+.tps-hud {
+  position: absolute;
+  inset: 0;
+  z-index: 26;
+  pointer-events: none;
+}
+
+.tps-hud.hidden {
+  display: none;
+}
+
+.tps-crosshair {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 16px;
+  height: 16px;
+  transform: translate(-50%, -50%);
+}
+
+.tps-crosshair::before,
+.tps-crosshair::after {
+  content: '';
+  position: absolute;
+  background: rgba(226, 232, 240, 0.92);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.55);
+}
+
+.tps-crosshair::before {
+  left: 50%;
+  top: 0;
+  width: 2px;
+  height: 100%;
+  transform: translateX(-50%);
+}
+
+.tps-crosshair::after {
+  top: 50%;
+  left: 0;
+  height: 2px;
+  width: 100%;
+  transform: translateY(-50%);
+}
+
+.tps-target-frame {
+  position: absolute;
+  left: 50%;
+  top: 56px;
+  transform: translateX(-50%);
+  min-width: 180px;
+  max-width: min(280px, calc(100% - 32px));
+  padding: 8px 12px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  background: rgba(8, 12, 22, 0.72);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+  text-align: center;
+}
+
+.tps-target-frame.hidden {
+  display: none;
+}
+
+.tps-target-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: #e2e8f0;
+  letter-spacing: 0.02em;
+  margin-bottom: 6px;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+}
+
+.tps-target-hp-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.9);
+  overflow: hidden;
+}
+
+.tps-target-hp-fill {
+  height: 100%;
+  width: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #22d3ee, #67e8f9);
+  transform-origin: left center;
+  transform: scaleX(1);
+}
+
+.tps-target-hp-text {
+  margin-top: 4px;
+  font-size: 11px;
+  color: rgba(148, 163, 184, 0.95);
 }
 
 .hero-skill-bar {

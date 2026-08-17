@@ -38,6 +38,12 @@ export interface UnitView {
   /** 上次写入的血条比例，避免每帧写 DOM */
   lastHpRatio: number
   lastHpEnraged: boolean
+  /** 钻冲透视剪影中 */
+  xrayActive: boolean
+  /** 透视前材质快照（恢复用） */
+  xrayBackup: { mesh: THREE.Mesh; material: THREE.Material | THREE.Material[] }[]
+  /** 视图已销毁（阻止异步加载回调误播死亡） */
+  disposed?: boolean
 }
 
 function aimYaw(unit: UnitInstance): number {
@@ -49,6 +55,48 @@ function aimYaw(unit: UnitInstance): number {
     return Math.atan2(unit.faceDx, unit.faceDz)
   }
   return unit.team === 'player' ? Math.PI : 0
+}
+
+/**
+ * 相对面朝的八向步态（鬼泣 / 锁定战斗）：
+ * 面朝目标侧移时播 Run_Left / Run_Right，避免正向 Run 造成滑步。
+ */
+function locoClipForVelocity(
+  moveDx: number,
+  moveDz: number,
+  faceDx: number | undefined,
+  faceDz: number | undefined,
+): string {
+  const moveLen = Math.hypot(moveDx, moveDz)
+  if (moveLen < 1e-5) return 'Run'
+  const mx = moveDx / moveLen
+  const mz = moveDz / moveLen
+  let fx = faceDx ?? 0
+  let fz = faceDz ?? 0
+  const fl = Math.hypot(fx, fz)
+  if (fl < 1e-5) return 'Run'
+  fx /= fl
+  fz /= fl
+  // 面朝局部：forward=(fx,fz)，right=(fz,-fx)（与 yaw=atan2(fx,fz) 一致）
+  const forward = mx * fx + mz * fz
+  const right = mx * fz - mz * fx
+  const absF = Math.abs(forward)
+  const absR = Math.abs(right)
+  if (absR > absF * 1.05) {
+    return right > 0 ? 'Run_Right' : 'Run_Left'
+  }
+  if (forward < -0.15) return 'Run_Back'
+  return 'Run'
+}
+
+function isAttackClipName(cur: string): boolean {
+  return (
+    cur.includes('punch') ||
+    cur.includes('kick') ||
+    cur.includes('sword') ||
+    cur.includes('gun_shoot') ||
+    cur.includes('attack')
+  )
 }
 
 function shortestAngleDelta(from: number, to: number): number {
@@ -122,6 +170,8 @@ export function createUnitView(unit: UnitInstance): UnitView {
     deathBaseY: 0,
     lastHpRatio: -1,
     lastHpEnraged: false,
+    xrayActive: false,
+    xrayBackup: [],
   }
 
   if (whenTurret) {
@@ -134,6 +184,10 @@ export function createUnitView(unit: UnitInstance): UnitView {
 
   if (whenCharacter) {
     void whenCharacter.then((handle) => {
+      if (view.disposed) {
+        handle?.dispose()
+        return
+      }
       view.character = handle
       if (!handle) return
       if (view.dying) {
@@ -196,22 +250,86 @@ export function tickUnitDeath(view: UnitView, dt: number): boolean {
   return view.deathElapsed >= view.deathDuration + 0.25
 }
 
+const XRAY_COLOR = new THREE.Color(0x7dd3fc)
+
+function clearUnitXray(view: UnitView) {
+  if (!view.xrayActive) return
+  for (const entry of view.xrayBackup) {
+    const cur = entry.mesh.material
+    const orig = entry.material
+    if (Array.isArray(cur)) {
+      const origArr = Array.isArray(orig) ? orig : [orig]
+      for (const m of cur) {
+        if (!origArr.includes(m)) m.dispose()
+      }
+    } else if (cur) {
+      const same =
+        cur === orig || (Array.isArray(orig) && orig.includes(cur as THREE.Material))
+      if (!same) (cur as THREE.Material).dispose()
+    }
+    entry.mesh.material = entry.material
+    entry.mesh.renderOrder = 0
+  }
+  view.xrayBackup = []
+  view.xrayActive = false
+}
+
+/** 隐身透视：半透明剪影，depthTest 关闭以便穿遮挡可见 */
+function applyUnitXray(view: UnitView) {
+  if (view.xrayActive) return
+  view.xrayBackup = []
+  view.root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh) || !obj.material) return
+    if (obj.name === 'groundRing') return
+    const original = obj.material
+    view.xrayBackup.push({ mesh: obj, material: original })
+    const srcList = Array.isArray(original) ? original : [original]
+    const clones = srcList.map((src) => {
+      const m = src.clone()
+      m.transparent = true
+      m.opacity = 0.42
+      m.depthTest = false
+      m.depthWrite = false
+      m.side = THREE.DoubleSide
+      if ('color' in m && (m as THREE.MeshStandardMaterial).color) {
+        ;(m as THREE.MeshStandardMaterial).color.copy(XRAY_COLOR)
+      }
+      if ('emissive' in m && (m as THREE.MeshStandardMaterial).emissive) {
+        const std = m as THREE.MeshStandardMaterial
+        std.emissive.copy(XRAY_COLOR)
+        std.emissiveIntensity = 0.85
+      }
+      m.needsUpdate = true
+      return m
+    })
+    obj.material = clones.length === 1 ? clones[0]! : clones
+    obj.renderOrder = 999
+  })
+  view.xrayActive = true
+}
+
 export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, dt = 1 / 60) {
   if (view.dying) return
 
   if (unit.hp <= 0) {
+    clearUnitXray(view)
     beginUnitDeath(view)
     return
   }
 
   if (unit.visualHidden) {
-    view.root.visible = false
-    view.lastX = unit.x
-    view.lastZ = unit.y
-    return
+    // 人模异步加载后补上透视材质
+    if (view.xrayActive && view.character && view.xrayBackup.length === 0) {
+      view.xrayActive = false
+    }
+    applyUnitXray(view)
+    view.root.visible = true
+    view.label.visible = false
+  } else {
+    clearUnitXray(view)
+    view.root.visible = true
+    view.label.visible = true
   }
-
-  view.root.visible = true
 
   const dx = unit.x - view.lastX
   const dz = unit.y - view.lastZ
@@ -280,36 +398,54 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
 
     if (view.character) {
       const stunned = (unit.stunLeft ?? 0) > 0
-      // 宇航员 R 禁锢等：眩晕时暂停人模动画，定格当前姿势
-      view.character.update(stunned ? 0 : dt)
+      const slowMul = unit.animSpeedMul
+      // 黑洞等：眩晕禁行动但仍缓慢播动画；普通眩晕则定格
+      const animDt =
+        stunned && slowMul != null && slowMul > 0 && slowMul < 0.99
+          ? dt * slowMul
+          : stunned
+            ? 0
+            : dt
+      view.character.update(animDt)
       if (stunned) {
-        // 不切 Run/Idle，保持被定住的那一帧
+        // 不切 Run/Idle，保持被控姿势（慢动作仍推进当前 clip）
       } else {
       const cur = view.character.current?.toLowerCase() ?? ''
       const runScale = unit.animSpeedMul ?? 1
-      const playRun = (fade: number) => {
-        view.character!.play('Run', fade, { timeScale: runScale })
+      const locoName = locoClipForVelocity(dx, dz, unit.faceDx, unit.faceDz)
+      const playLoco = (fade: number) => {
+        view.character!.play(locoName, fade, { timeScale: runScale })
       }
-      const inAttack =
-        cur.includes('punch') ||
-        cur.includes('kick') ||
-        cur.includes('sword') ||
-        cur.includes('gun_shoot') ||
-        cur.includes('attack')
-      if (cur.includes('death')) {
-        // 死亡由技能接管，不切 Run/Idle
+      const locoMatchesCurrent = (): boolean => {
+        const want = locoName.toLowerCase()
+        if (want === 'run') {
+          return (
+            (cur.includes('run') || cur.includes('walk')) &&
+            !cur.includes('left') &&
+            !cur.includes('right') &&
+            !cur.includes('back') &&
+            !cur.includes('shoot')
+          )
+        }
+        return cur.includes(want)
+      }
+      const inAttack = isAttackClipName(cur)
+      if (cur.includes('death') || cur.includes('dying') || cur.includes('dead')) {
+        // 存活单位不应卡在死亡姿势（同模型实例串扰时强制自愈）
+        if (moving) playLoco(0.08)
+        else view.character.play('Idle_Gun', 0.08)
       } else if (view.skillAnimUntil != null && performance.now() < view.skillAnimUntil) {
         // R 等技能一次性动作锁定期：开始移动则打断切跑步（钻冲俯身期间不打断）
         if (moving && !(unit.visualPitch != null && unit.visualPitch > 0.001)) {
           view.skillAnimUntil = undefined
-          playRun(0.1)
+          playLoco(0.1)
         }
       } else if (view.skillAnimUntil != null) {
         // 锁定期结束：强制离开技能定格姿势
         view.skillAnimUntil = undefined
         if (unit.visualPitch != null && unit.visualPitch > 0.001) {
           // 钻冲仍在俯身：保持当前剪辑
-        } else if (moving) playRun(0.12)
+        } else if (moving) playLoco(0.12)
         else view.character.play('Idle_Gun', 0.12)
       } else if (cur.includes('roll') && view.character.isCurrentPlaying()) {
         // 翻滚进行中
@@ -317,33 +453,32 @@ export function syncUnitView(view: UnitView, unit: UnitInstance, time: number, d
         // 翻滚已结束 / 钻冲俯身：不切 Run 抢姿态
         if (unit.visualPitch != null && unit.visualPitch > 0.001) {
           // hold
-        } else if (moving) playRun(0.12)
+        } else if (moving) playLoco(0.12)
         else view.character.play('Idle_Gun', 0.12)
       } else if (cur.includes('interact') && view.character.isCurrentPlaying()) {
         // R 施法 Interact 进行中：移动则打断切跑步
         if (moving) {
           view.skillAnimUntil = undefined
-          playRun(0.1)
+          playLoco(0.1)
         }
       } else if (cur.includes('interact')) {
-        if (moving) playRun(0.12)
+        if (moving) playLoco(0.12)
         else view.character.play('Idle_Gun', 0.12)
       } else if (inAttack && view.character.isCurrentPlaying()) {
-        // 攻击进行中：若已取消挥击并开始移动，打断攻击切跑步
+        // 挥击进行中保持攻击剪辑；勿边走边切 Run（会与斩击特效一起抖）
+        // 挥击已结束但仍卡在攻击姿势且在移动时，再切方向跑步
         if (moving && !unit.attackSwing) {
-          playRun(0.1)
+          playLoco(0.1)
         }
       } else if (inAttack) {
         // 攻击剪辑已播完但仍停在攻击姿势 → 还原
-        if (moving) playRun(0.12)
+        if (moving) playLoco(0.12)
         else view.character.play('Idle_Gun', 0.12)
-      } else if (moving && !view.moving) {
-        playRun(0.15)
+      } else if (moving) {
+        if (!locoMatchesCurrent()) playLoco(view.moving ? 0.1 : 0.15)
+        else view.character.setTimeScale(runScale)
       } else if (!moving && view.moving) {
         view.character.play('Idle_Gun', 0.2)
-      } else if (moving && cur.includes('run')) {
-        // 罩内加速时同步跑步速率；离开罩后恢复 1
-        view.character.setTimeScale(runScale)
       }
       }
     }
@@ -464,6 +599,10 @@ export function triggerUnitAttackAnim(
 }
 
 export function disposeUnitView(view: UnitView, scene: THREE.Scene) {
+  view.disposed = true
+  clearUnitXray(view)
+  view.character?.dispose()
+  view.character = null
   view.label.element.remove()
   if (view.label.parent) view.label.parent.remove(view.label)
 

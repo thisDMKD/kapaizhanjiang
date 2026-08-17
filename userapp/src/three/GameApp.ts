@@ -25,6 +25,7 @@ import {
   type HeroBuffId,
   type StarLevel,
 } from '../data/gameData'
+import { isLanePlayMode, usesMobaControl, usesTpsControl } from '../data/modeProfile'
 import { TURRET_SKILL_BY_ID, TURRET_SKILL_DESC, TURRET_SKILL_LABEL } from '../data/turretSkills'
 import { sound } from '../audio/Sound'
 import { playFuseAnimation } from '../ui/FuseAnim'
@@ -53,6 +54,7 @@ import {
   type UnitView,
 } from './UnitView'
 import { FpsController } from './FpsController'
+import { TpsController } from './TpsController'
 import { createHeroAimRing, createHeroFanAim, createHeroCastRangeRing, createHeroCageMesh, type HeroCageHandle } from './heroCage'
 import { createHeroLockOnMarker, type HeroLockOnHandle } from './heroLockOn'
 import { unitCollisionRadius } from '../core/unitCollision'
@@ -164,6 +166,19 @@ export class GameApp {
   private beachDrillMeshes: THREE.Group[] = []
   private beachDrillSpotMats: THREE.ShaderMaterial[] = []
   private beachDrillSpinAcc = 0
+  /** 海滩 W 黑洞引导视觉 */
+  private beachBlackHoleMesh: THREE.Group | null = null
+  /** 海滩 Q 抬砸：英雄→目标连线 */
+  private beachQLinkMeshes: THREE.Line[] = []
+  /** 海滩 R：特写镜头混合 0=常规 1=特写 */
+  private beachRCamBlend = 0
+  private readonly heroCamOffsetNormal = new THREE.Vector3(0, 10.5, 13)
+  /** R 半近景：比贴身特写更疏，避免贴模 */
+  private readonly heroCamOffsetClose = new THREE.Vector3(0.2, 6.5, 7.5)
+  private readonly beachRFovNormal = 45
+  private readonly beachRFovClose = 38
+  private readonly _beachCamOffset = new THREE.Vector3()
+  private readonly _beachCamLook = new THREE.Vector3()
   private heroFollow = false
   private heroCamOffset = new THREE.Vector3(0, 10.5, 13)
   private dragUid: string | null = null
@@ -226,7 +241,9 @@ export class GameApp {
   private camThetaDelta = 0
   private camOffset = new THREE.Vector3()
   private fps: FpsController
+  private tps: TpsController
   private fpsMode = false
+  private tpsMode = false
   private buildGhost: THREE.Mesh | null = null
   private savedOrbitTarget = new THREE.Vector3()
   /** 世界光：运行时按画质开关辅光 / 阴影 */
@@ -308,10 +325,16 @@ export class GameApp {
     btnModeLegion: document.getElementById('btn-mode-legion')!,
     btnModeGunner: document.getElementById('btn-mode-gunner')!,
     btnModeHero: document.getElementById('btn-mode-hero')!,
+    btnModeAction: document.getElementById('btn-mode-action')!,
     heroPick: document.getElementById('hero-pick')!,
     heroPickList: document.getElementById('hero-pick-list')!,
     btnHeroPickBack: document.getElementById('btn-hero-pick-back')!,
     heroSkillBar: document.getElementById('hero-skill-bar')!,
+    tpsHud: document.getElementById('tps-hud')!,
+    tpsTargetFrame: document.getElementById('tps-target-frame')!,
+    tpsTargetName: document.getElementById('tps-target-name')!,
+    tpsTargetHpFill: document.getElementById('tps-target-hp-fill')!,
+    tpsTargetHpText: document.getElementById('tps-target-hp-text')!,
     btnHowToPlay: document.getElementById('btn-how-to-play')!,
     gfxQuality: document.getElementById('gfx-quality') as HTMLSelectElement,
     gfxHint: document.getElementById('gfx-hint')!,
@@ -395,6 +418,8 @@ export class GameApp {
     this.dmgFloat = new DamageFloatFx(this.scene)
     this.fps = new FpsController(this.camera, this.renderer.domElement, this.state)
     this.fps.bind()
+    this.tps = new TpsController(this.camera, this.renderer.domElement, this.state)
+    this.tps.bind()
     const pillarMeshes = this.setupLights()
     this.mountBoard(BOARD, pillarMeshes)
     this.crystalZoneGroup = buildCrystalZone(this.scene).group
@@ -433,6 +458,7 @@ export class GameApp {
     this.el.btnModeLegion.addEventListener('click', () => this.startPlayMode('legion'))
     this.el.btnModeGunner.addEventListener('click', () => this.startPlayMode('gunner'))
     this.el.btnModeHero.addEventListener('click', () => this.startPlayMode('hero'))
+    this.el.btnModeAction.addEventListener('click', () => this.startPlayMode('action'))
     this.el.btnHeroPickBack.addEventListener('click', () => this.returnToHomeFromEnd())
     this.el.heroSkillBar.querySelectorAll<HTMLButtonElement>('.hero-skill[data-skill]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -524,7 +550,9 @@ export class GameApp {
   private returnToHomeFromEnd() {
     // 先退出 FPS 并解锁指针，避免关弹层时异步 requestPointerLock 把光标再锁上
     if (this.fpsMode) this.leaveFps('phase')
+    if (this.tpsMode) this.leaveTps()
     this.fps.uiBlocking = false
+    this.tps.uiBlocking = false
     this.ensureCursorVisible()
 
     this.el.homeConfirm.classList.add('hidden')
@@ -544,8 +572,10 @@ export class GameApp {
     this.controls.enabled = true
     this.selectedLoadoutId = null
     this.combatPreviewOpen = false
-    this.setCrystalCamera(false)
-    this.setDeployCamera(false)
+    this.crystalCameraActive = false
+    this.deployCameraActive = false
+    // 枪兵 FPS / 水晶防守后回首页：立刻回到俯视默认位，避免残留第一人称位
+    this.snapOrbitCameraDefault()
     this.combatIntroHold = false
     this.hideCombatIntro()
     this.state.returnToMenu()
@@ -553,6 +583,84 @@ export class GameApp {
     this.refreshUi()
     this.syncUnits(0)
     this.syncCrystalView(0)
+  }
+
+  /** 横向推塔局（英雄 / 动作） */
+  private isLaneMode() {
+    return isLanePlayMode(this.state.playMode)
+  }
+
+  /** MOBA 点地操作 */
+  private isMobaMode() {
+    return usesMobaControl(this.state.playMode)
+  }
+
+  /** 第三人称动作操作 */
+  private isTpsMode() {
+    return usesTpsControl(this.state.playMode)
+  }
+
+  private leaveTps() {
+    if (!this.tpsMode) return
+    this.tps.exit()
+    this.tpsMode = false
+    this.syncTpsHud(false)
+    this.snapOrbitCameraDefault()
+  }
+
+  private enterTps() {
+    if (this.fpsMode) this.leaveFps('phase')
+    this.leaveTps()
+    this.tpsMode = true
+    this.controls.enabled = false
+    this.heroFollow = false
+    this.tps.enter()
+    this.syncOrbitMouseButtons()
+    this.syncTpsHud(true)
+  }
+
+  private syncTpsHud(forceShow?: boolean) {
+    const show =
+      forceShow ??
+      (this.tpsMode &&
+        (this.state.phase === 'combat' || this.state.phase === 'victory') &&
+        !!this.state.heroUnit)
+    this.el.tpsHud.classList.toggle('hidden', !show)
+    this.el.tpsHud.setAttribute('aria-hidden', show ? 'false' : 'true')
+    if (!show) {
+      this.el.tpsTargetFrame.classList.add('hidden')
+      this.el.tpsTargetFrame.setAttribute('aria-hidden', 'true')
+      return
+    }
+
+    const uid = this.state.heroAttackUid
+    const foe =
+      uid === 'enemy_crystal'
+        ? this.state.enemyCrystal && this.state.enemyCrystal.hp > 0
+          ? this.state.enemyCrystal
+          : null
+        : uid
+          ? this.state.enemyUnits.find((e) => e.uid === uid && e.hp > 0) ?? null
+          : null
+    if (!foe) {
+      this.el.tpsTargetFrame.classList.add('hidden')
+      this.el.tpsTargetFrame.setAttribute('aria-hidden', 'true')
+      return
+    }
+    this.el.tpsTargetFrame.classList.remove('hidden')
+    this.el.tpsTargetFrame.setAttribute('aria-hidden', 'false')
+    if (foe.uid === 'enemy_crystal') {
+      this.el.tpsTargetName.textContent = '敌方水晶'
+    } else {
+      try {
+        this.el.tpsTargetName.textContent = getUnitDef(foe.defId).name
+      } catch {
+        this.el.tpsTargetName.textContent = '目标'
+      }
+    }
+    const ratio = foe.maxHp > 0 ? Math.max(0, Math.min(1, foe.hp / foe.maxHp)) : 0
+    this.el.tpsTargetHpFill.style.transform = `scaleX(${ratio})`
+    this.el.tpsTargetHpText.textContent = `${Math.ceil(foe.hp)} / ${Math.ceil(foe.maxHp)}`
   }
 
   /** 首页选择模式开局 */
@@ -563,15 +671,18 @@ export class GameApp {
     this.hideFpsWaveClearModal()
     this.cancelCardDrag()
     if (this.fpsMode) this.leaveFps('phase')
+    if (this.tpsMode) this.leaveTps()
     this.fx.clear()
     this.dmgFloat.clear()
     this.clearUnits()
     this.clearHeroFx()
     this.selectedLoadoutId = null
     this.combatPreviewOpen = false
-    this.setCrystalCamera(false)
-    this.setDeployCamera(false)
+    this.crystalCameraActive = false
+    this.deployCameraActive = false
     this.heroFollow = false
+    // 从枪兵回到军团/英雄：强制俯视初始镜头（勿沿用 FPS 眼高或未完成的 tween）
+    this.snapOrbitCameraDefault()
 
     this.state.startFromMenu(mode)
     this.ensureBoardForMode(mode)
@@ -581,7 +692,7 @@ export class GameApp {
 
     if (mode === 'gunner') {
       this.onPossessClick()
-    } else if (mode === 'hero') {
+    } else if (isLanePlayMode(mode)) {
       this.openHeroPick()
       sound.play('drop')
       this.showToast(this.state.message)
@@ -591,14 +702,47 @@ export class GameApp {
     }
   }
 
+  /**
+   * 立刻切回俯视默认位（无动画）。
+   * 用于离开 FPS / 回首页 / 重新选模式，避免第一人称位、水晶位或中断 tween 残留。
+   */
+  private snapOrbitCameraDefault() {
+    this.cameraAnimating = false
+    this.deployCameraActive = false
+    this.crystalCameraActive = false
+    if (Math.abs(this.camera.fov - 45) > 0.05) {
+      this.camera.fov = 45
+      this.camera.near = 0.1
+      this.camera.updateProjectionMatrix()
+    }
+    this.camera.rotation.order = 'XYZ'
+    this.camera.position.copy(CAM_DEFAULT_POS)
+    this.camera.up.copy(CAM_DEFAULT_UP)
+    this.camera.lookAt(CAM_DEFAULT_LOOK)
+    this.controls.target.copy(CAM_DEFAULT_LOOK)
+    this.camPosTarget.copy(CAM_DEFAULT_POS)
+    this.camLookTarget.copy(CAM_DEFAULT_LOOK)
+    this.camLookLerp.copy(CAM_DEFAULT_LOOK)
+    this.camUpTarget.copy(CAM_DEFAULT_UP)
+    this.savedOrbitTarget.copy(CAM_DEFAULT_LOOK)
+    this.controls.minDistance = 8
+    this.controls.maxDistance = 24
+    this.controls.enabled = true
+    this.controls.enableRotate = true
+    this.controls.enablePan = true
+    this.controls.enableZoom = true
+    this.controls.update()
+    this.syncOrbitMouseButtons()
+  }
+
   private ensureBoardForMode(mode: PlayMode | null) {
-    const layout = mode === 'hero' ? HERO_BOARD : BOARD
+    const layout = isLanePlayMode(mode) ? HERO_BOARD : BOARD
     if (this.boardLayout === layout && this.boardGroup) {
-      if (mode === 'hero') this.syncPlacementGridVisibility()
+      if (isLanePlayMode(mode)) this.syncPlacementGridVisibility()
       return
     }
     this.mountBoard(layout, this.arenaDecor?.flowPillars ?? [])
-    if (mode === 'hero') this.syncPlacementGridVisibility()
+    if (isLanePlayMode(mode)) this.syncPlacementGridVisibility()
   }
 
   private mountBoard(layout: BoardLayout, pillars: THREE.Mesh[]) {
@@ -671,11 +815,15 @@ export class GameApp {
       this.returnToHomeFromEnd()
       return
     }
-    this.heroFollow = true
-    this.controls.enabled = false
-    this.syncOrbitMouseButtons()
+    if (this.isTpsMode()) {
+      this.enterTps()
+    } else {
+      this.heroFollow = true
+      this.controls.enabled = false
+      this.syncOrbitMouseButtons()
+    }
     sound.play('fight')
-    // 英雄无建造阶段：跳过放置格淡出与开局 3-2-1
+    // 推塔局无建造阶段：跳过放置格淡出与开局 3-2-1
     this.onCombatStarted({ holdGameplay: false })
     this.refreshUi()
     this.syncUnits(0)
@@ -695,8 +843,23 @@ export class GameApp {
     if (this.heroFanAim) this.heroFanAim.visible = false
     if (this.heroCastRangeRing) this.heroCastRangeRing.visible = false
     this.clearHeroZoneMeshes()
+    this.clearBeachDrill()
+    this.clearBeachQLinks()
+    this.clearBeachBlackHole()
     this.hideHeroLockOn()
     this.syncHeroAttackPendingUi()
+    // 动作模式 TPS 自管镜头；勿把 FOV/偏移打回英雄俯视默认
+    if (!this.tpsMode) this.resetBeachRCamera()
+  }
+
+  private resetBeachRCamera() {
+    this.beachRCamBlend = 0
+    this.heroCamOffset.copy(this.heroCamOffsetNormal)
+    if (this.tpsMode) return
+    if (Math.abs(this.camera.fov - this.beachRFovNormal) > 0.05) {
+      this.camera.fov = this.beachRFovNormal
+      this.camera.updateProjectionMatrix()
+    }
   }
 
   private clearHeroZoneMeshes() {
@@ -724,6 +887,134 @@ export class GameApp {
       })
       this.heroWindZoneMesh = null
     }
+  }
+
+  private clearBeachBlackHole() {
+    if (!this.beachBlackHoleMesh) return
+    this.scene.remove(this.beachBlackHoleMesh)
+    this.beachBlackHoleMesh.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        o.geometry.dispose()
+        const m = o.material
+        if (Array.isArray(m)) m.forEach((x) => x.dispose())
+        else m.dispose()
+      }
+    })
+    this.beachBlackHoleMesh = null
+  }
+
+  private makeBeachBlackHoleMesh(radius: number): THREE.Group {
+    const g = new THREE.Group()
+    g.name = 'beachBlackHole'
+    const deep = BEACH_SKILLS.colorDeep
+    const soft = BEACH_SKILLS.colorSoft
+
+    const addFlatCircle = (
+      name: string,
+      geo: THREE.BufferGeometry,
+      color: number,
+      opacity: number,
+      y: number,
+      additive = false,
+    ) => {
+      const mesh = new THREE.Mesh(
+        geo,
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          ...(additive ? { blending: THREE.AdditiveBlending } : {}),
+        }),
+      )
+      mesh.rotation.x = -Math.PI / 2
+      mesh.position.y = y
+      mesh.name = name
+      g.add(mesh)
+      return mesh
+    }
+
+    // 纯圆形：内核 + 多层同心环（无辐条/竖柱）
+    addFlatCircle('bhCore', new THREE.CircleGeometry(radius * 0.28, 48), 0x020617, 0.94, 0.04)
+    addFlatCircle(
+      'bhInner',
+      new THREE.RingGeometry(radius * 0.26, radius * 0.48, 64),
+      soft,
+      0.45,
+      0.05,
+      true,
+    )
+    addFlatCircle(
+      'bhDisc',
+      new THREE.RingGeometry(radius * 0.42, radius * 0.82, 64),
+      deep,
+      0.55,
+      0.055,
+      true,
+    )
+    addFlatCircle(
+      'bhMid',
+      new THREE.RingGeometry(radius * 0.55, radius * 0.72, 64),
+      soft,
+      0.35,
+      0.06,
+      true,
+    )
+    addFlatCircle(
+      'bhRim',
+      new THREE.RingGeometry(radius * 0.86, radius, 64),
+      soft,
+      0.8,
+      0.065,
+      true,
+    )
+    addFlatCircle(
+      'bhHalo',
+      new THREE.RingGeometry(radius * 0.92, radius * 1.08, 64),
+      deep,
+      0.28,
+      0.07,
+      true,
+    )
+
+    return g
+  }
+
+  private syncBeachBlackHole(time: number) {
+    const zone = this.state.heroBeachW
+    if (!zone || !this.isLaneMode()) {
+      this.clearBeachBlackHole()
+      return
+    }
+    if (!this.beachBlackHoleMesh) {
+      this.beachBlackHoleMesh = this.makeBeachBlackHoleMesh(zone.radius)
+      this.scene.add(this.beachBlackHoleMesh)
+    }
+    this.beachBlackHoleMesh.position.set(zone.x, 0, zone.y)
+    const life = 1 - zone.elapsed / Math.max(0.01, zone.maxDuration)
+    const fade = 0.55 + 0.45 * Math.min(1, life * 1.2)
+    const breathe = 0.92 + 0.08 * Math.sin(time * 6)
+
+    // 同心环反向旋转，保持圆形轮廓
+    const disc = this.beachBlackHoleMesh.getObjectByName('bhDisc')
+    if (disc) disc.rotation.z = time * 1.35
+    const mid = this.beachBlackHoleMesh.getObjectByName('bhMid')
+    if (mid) mid.rotation.z = -time * 1.9
+    const inner = this.beachBlackHoleMesh.getObjectByName('bhInner')
+    if (inner) inner.rotation.z = time * 2.4
+    const rim = this.beachBlackHoleMesh.getObjectByName('bhRim')
+    if (rim) rim.rotation.z = -time * 1.1
+    const halo = this.beachBlackHoleMesh.getObjectByName('bhHalo')
+    if (halo) halo.rotation.z = time * 0.7
+
+    this.beachBlackHoleMesh.traverse((o) => {
+      if (!(o instanceof THREE.Mesh) || !o.material || !('opacity' in o.material)) return
+      const mat = o.material as THREE.MeshBasicMaterial
+      if (o.userData.baseOpacity == null) o.userData.baseOpacity = mat.opacity
+      const base = o.userData.baseOpacity as number
+      mat.opacity = base * fade * breathe
+    })
   }
 
   private makeFireZoneMesh(radius: number, kind: 'w' | 'spread'): THREE.Group {
@@ -957,7 +1248,7 @@ export class GameApp {
   }
 
   private syncHeroZoneVisuals(time: number) {
-    if (this.state.playMode !== 'hero') {
+    if (!this.isLaneMode()) {
       if (this.heroFireZoneMeshes.size || this.heroWindZoneMesh) this.clearHeroZoneMeshes()
       return
     }
@@ -1114,15 +1405,15 @@ export class GameApp {
 
   private syncHeroAttackPendingUi() {
     const pending =
-      this.state.playMode === 'hero' &&
+      this.isLaneMode() &&
       this.state.phase === 'combat' &&
       this.state.heroAttackPending
     this.renderer.domElement.classList.toggle('hero-a-pending', pending)
     document.body.classList.toggle('hero-a-pending', pending)
     // 待命时禁用左键转镜头，避免点选变成拖视角
-    if (this.state.playMode === 'hero' && this.state.phase === 'combat') {
+    if (this.isLaneMode() && this.state.phase === 'combat') {
       this.controls.enableRotate =
-        !pending && !this.state.heroAimingR && !this.state.heroAimingW
+        !pending && !this.state.heroAimingR && !this.state.heroAimingW && !this.state.heroAimingQ
     }
   }
 
@@ -1139,7 +1430,7 @@ export class GameApp {
   }
 
   private syncHeroLockOn(time: number, dt: number) {
-    const uid = this.state.playMode === 'hero' ? this.state.heroAttackUid : null
+    const uid = this.isLaneMode() ? this.state.heroAttackUid : null
     if (!uid) {
       this.hideHeroLockOn()
       return
@@ -1193,14 +1484,23 @@ export class GameApp {
   }
 
   private syncHeroAimRing() {
+    // 动作模式：无瞄准确认，不显示英雄瞄准环
+    if (this.isTpsMode()) {
+      if (this.heroAimRing) this.heroAimRing.visible = false
+      if (this.heroFanAim) this.heroFanAim.visible = false
+      if (this.heroCastRangeRing) this.heroCastRangeRing.visible = false
+      return
+    }
     const aiming =
-      this.state.phase === 'combat' && (this.state.heroAimingR || this.state.heroAimingW)
+      this.state.phase === 'combat' &&
+      (this.state.heroAimingR || this.state.heroAimingW || this.state.heroAimingQ)
     const bmFanAim = aiming && this.state.heroAimingR && this.state.isBusinessMan()
     const circleAim = aiming && !bmFanAim
-    // 点选落点：商人 W / 海滩 W·R / 宇航员 R
+    // 点选落点：商人 W / 海滩 Q·W·R / 宇航员 R
     const pointCast =
       aiming &&
-      ((this.state.heroAimingW && (this.state.isBusinessMan() || this.state.isBeach())) ||
+      ((this.state.heroAimingQ && this.state.isBeach()) ||
+        (this.state.heroAimingW && (this.state.isBusinessMan() || this.state.isBeach())) ||
         (this.state.heroAimingR && !this.state.isBusinessMan()))
 
     if (this.heroAimRing) this.heroAimRing.visible = !!circleAim
@@ -1258,6 +1558,8 @@ export class GameApp {
       scale = BM_SKILLS.w.zoneRadius / HERO_SKILLS.r.radius
     } else if (this.state.heroAimingW && this.state.isBeach()) {
       scale = BEACH_SKILLS.w.radius / HERO_SKILLS.r.radius
+    } else if (this.state.heroAimingQ && this.state.isBeach()) {
+      scale = BEACH_SKILLS.q.lockRadius / HERO_SKILLS.r.radius
     } else if (this.state.heroAimingR && this.state.isBeach()) {
       scale = BEACH_SKILLS.r.lockRadius / HERO_SKILLS.r.radius
     }
@@ -1265,6 +1567,7 @@ export class GameApp {
   }
 
   private heroPointCastRange(): number {
+    if (this.state.heroAimingQ && this.state.isBeach()) return BEACH_SKILLS.q.castRange
     if (this.state.heroAimingW && this.state.isBusinessMan()) return BM_SKILLS.w.castRange
     if (this.state.heroAimingW && this.state.isBeach()) return BEACH_SKILLS.w.castRange
     if (this.state.heroAimingR && this.state.isBeach()) return BEACH_SKILLS.r.castRange
@@ -1274,14 +1577,56 @@ export class GameApp {
   private updateHeroFollowCamera() {
     const hero = this.state.heroUnit
     if (!hero || hero.hp <= 0) return
-    const target = new THREE.Vector3(hero.x, 0.6, hero.y)
-    const desired = target.clone().add(this.heroCamOffset)
-    this.camera.position.lerp(desired, 0.12)
-    this.controls.target.lerp(target, 0.12)
+
+    const st = this.state.heroBeachR
+    const wantClose = st ? 1 : 0
+    this.beachRCamBlend += (wantClose - this.beachRCamBlend) * 0.14
+    if (Math.abs(this.beachRCamBlend - wantClose) < 0.002) this.beachRCamBlend = wantClose
+
+    const blend = this.beachRCamBlend
+    this._beachCamOffset.lerpVectors(this.heroCamOffsetNormal, this.heroCamOffsetClose, blend)
+
+    // 特写注视：起跳看英雄；连斩跟当前目标；回退看释放点附近
+    let lookX = hero.x
+    let lookY = 0.75 + blend * 0.35
+    let lookZ = hero.y
+    if (st) {
+      if (st.phase === 'rise') {
+        lookY = 0.9 + BEACH_SKILLS.r.jumpHeight * 0.35
+      } else if (st.phase === 'strike' && st.strikeIndex < st.marks.length) {
+        const mark = st.marks[st.strikeIndex]!
+        const foe = this.state.enemyUnits.find((e) => e.uid === mark.uid && e.hp > 0)
+        if (foe) {
+          lookX = foe.x * 0.65 + hero.x * 0.35
+          lookZ = foe.y * 0.65 + hero.y * 0.35
+          lookY = 0.95
+        }
+      } else if (st.phase === 'return') {
+        lookX = st.originX * 0.4 + hero.x * 0.6
+        lookZ = st.originY * 0.4 + hero.y * 0.6
+      }
+    }
+
+    this._beachCamLook.set(lookX, lookY, lookZ)
+    const desired = this._beachCamLook.clone().add(this._beachCamOffset)
+    const lerpPos = blend > 0.05 ? 0.22 : 0.12
+    const lerpLook = blend > 0.05 ? 0.2 : 0.12
+    this.camera.position.lerp(desired, lerpPos)
+    this.controls.target.lerp(this._beachCamLook, lerpLook)
     this.camera.lookAt(this.controls.target)
+
+    const fov = THREE.MathUtils.lerp(this.beachRFovNormal, this.beachRFovClose, blend)
+    if (Math.abs(this.camera.fov - fov) > 0.05) {
+      this.camera.fov = fov
+      this.camera.updateProjectionMatrix()
+    }
+
+    // 同步常规 offset，避免其它逻辑读到旧值
+    this.heroCamOffset.copy(this._beachCamOffset)
   }
 
   private groundPointFromPointer(): { x: number; y: number } | null {
+    if (this.tpsMode) return this.tps.getCastGroundPoint()
     if (!this.raycaster.ray.intersectPlane(this.groundPlane, this.groundHit)) return null
     return { x: this.groundHit.x, y: this.groundHit.z }
   }
@@ -1310,8 +1655,44 @@ export class GameApp {
   }
 
   private tryHeroQ() {
-    if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
+    if (!this.isLaneMode() || this.state.phase !== 'combat') return
     if (this.isCombatIntroHolding()) return
+    if (this.tpsMode) {
+      const events = this.tps.castQ()
+      if (events.length) {
+        this.handleCombatEvents(events)
+        sound.play('drop')
+        this.refreshHeroSkillBar()
+        this.syncHeroAimRing()
+      } else if (this.state.message) {
+        this.showToast(this.state.message)
+      }
+      return
+    }
+    if (this.state.isBeach()) {
+      if (this.state.heroAimingW) this.state.cancelHeroWAim()
+      if (this.state.heroAimingR) this.state.cancelHeroRAim()
+      if (this.state.heroBeachW) {
+        this.showToast('黑洞引导中')
+        return
+      }
+      if (this.state.heroBeachQ) {
+        this.showToast('抬砸进行中')
+        return
+      }
+      if (this.state.heroAimingQ) {
+        this.state.cancelHeroQAim()
+      } else {
+        this.state.beginHeroQAim()
+        if (!this.state.heroAimingQ && this.state.message) {
+          this.showToast(this.state.message)
+        }
+      }
+      this.syncHeroAimRing()
+      this.refreshHeroSkillBar()
+      this.syncHeroAttackPendingUi()
+      return
+    }
     const hero = this.state.heroUnit
     if (!hero) return
     const gp = this.groundPointFromPointer()
@@ -1335,9 +1716,38 @@ export class GameApp {
   }
 
   private tryHeroW() {
-    if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
+    if (!this.isLaneMode() || this.state.phase !== 'combat') return
     if (this.isCombatIntroHolding()) return
+    if (this.tpsMode) {
+      const events = this.tps.castW()
+      if (events.length) {
+        this.handleCombatEvents(events)
+        sound.play('drop')
+        this.refreshHeroSkillBar()
+        this.syncHeroAimRing()
+      } else if (this.state.message) {
+        this.showToast(this.state.message)
+      }
+      return
+    }
+    if (this.state.isBeach() && this.state.heroBeachQ) {
+      this.showToast('抬砸进行中')
+      return
+    }
+    if (this.state.isBeach() && this.state.heroBeachR) {
+      this.showToast('钻冲进行中')
+      return
+    }
+    if (this.state.isBeach() && this.state.heroBeachW) {
+      const events = this.state.cancelBeachWSkill()
+      if (events.length) this.handleCombatEvents(events)
+      this.showToast(this.state.message || '黑洞结束')
+      this.refreshHeroSkillBar()
+      this.syncHeroAttackPendingUi()
+      return
+    }
     if (this.state.isBusinessMan() || this.state.isBeach()) {
+      if (this.state.heroAimingQ) this.state.cancelHeroQAim()
       if (this.state.heroAimingW) {
         this.state.cancelHeroWAim()
       } else {
@@ -1362,14 +1772,39 @@ export class GameApp {
   }
 
   private tryHeroRKey() {
-    if (this.state.playMode !== 'hero' || this.state.phase !== 'combat') return
+    if (!this.isLaneMode() || this.state.phase !== 'combat') return
     if (this.isCombatIntroHolding()) return
+    if (this.tpsMode) {
+      const events = this.tps.castR()
+      if (events.length) {
+        this.handleCombatEvents(events)
+        sound.play('drop')
+        this.refreshHeroSkillBar()
+        this.syncHeroAimRing()
+        this.syncHeroCageVisual()
+      } else if (this.state.message) {
+        this.showToast(this.state.message)
+      }
+      return
+    }
     if (this.state.heroAimingW) {
       this.state.cancelHeroWAim()
       this.syncHeroAimRing()
     }
+    if (this.state.heroAimingQ) {
+      this.state.cancelHeroQAim()
+      this.syncHeroAimRing()
+    }
     if (this.state.isBeach()) {
       // 进行中不可取消；瞄准中再按取消瞄准
+      if (this.state.heroBeachQ) {
+        this.showToast('抬砸进行中')
+        return
+      }
+      if (this.state.heroBeachW) {
+        this.showToast('黑洞引导中')
+        return
+      }
       if (this.state.heroBeachR) {
         this.state.cancelBeachRSkill()
         if (this.state.message) this.showToast(this.state.message)
@@ -1404,7 +1839,7 @@ export class GameApp {
   }
 
   private tryUpgradeHeroSkill(skill: 'q' | 'w' | 'e' | 'r') {
-    if (this.state.playMode !== 'hero') return
+    if (!this.isLaneMode()) return
     const ok = this.state.upgradeHeroSkill(skill)
     this.showToast(this.state.message)
     if (ok) {
@@ -1416,7 +1851,7 @@ export class GameApp {
 
   private refreshHeroSkillBar() {
     const show =
-      this.state.playMode === 'hero' &&
+      this.isLaneMode() &&
       (this.state.phase === 'combat' || this.state.phase === 'victory')
     this.el.heroSkillBar.classList.toggle('hidden', !show)
     this.el.heroSkillBar.setAttribute('aria-hidden', show ? 'false' : 'true')
@@ -1428,6 +1863,7 @@ export class GameApp {
     const qCd = Math.ceil(this.state.heroCdQ)
     const wCd = Math.ceil(this.state.heroCdW)
     const rCd = Math.ceil(this.state.heroCdR)
+    const tpsKeys = this.isTpsMode()
     const sig = [
       this.state.heroUnit?.defId ?? '',
       this.state.wave,
@@ -1443,9 +1879,21 @@ export class GameApp {
       this.state.isBusinessMan() ? 1 : 0,
       this.state.isBeach() ? 1 : 0,
       this.state.heroBeachR ? 1 : 0,
+      tpsKeys ? 1 : 0,
     ].join('|')
     if (sig === this.heroSkillBarSig) return
     this.heroSkillBarSig = sig
+
+    // 动作模式用数字键，英雄模式仍用 QWER
+    const keyLabels = tpsKeys
+      ? ({ q: '1', w: '2', e: '3', r: '4' } as const)
+      : ({ q: 'Q', w: 'W', e: 'E', r: 'R' } as const)
+    for (const skill of ['q', 'w', 'e', 'r'] as const) {
+      const keyEl = this.el.heroSkillBar.querySelector<HTMLElement>(
+        `.hero-skill[data-skill="${skill}"] .hero-skill-key`,
+      )
+      if (keyEl) keyEl.textContent = keyLabels[skill]
+    }
 
     const setCd = (key: 'q' | 'w' | 'r', cd: number) => {
       const el = this.el.heroSkillBar.querySelector<HTMLElement>(`[data-cd="${key}"]`)
@@ -1503,7 +1951,10 @@ export class GameApp {
       const skillBtn = this.el.heroSkillBar.querySelector<HTMLButtonElement>(
         `.hero-skill[data-skill="${skill}"]`,
       )
-      if (skillBtn) skillBtn.title = heroSkillLabel(this.state.heroUnit?.defId, skill)
+      if (skillBtn) {
+        const label = heroSkillLabel(this.state.heroUnit?.defId, skill)
+        skillBtn.title = `${keyLabels[skill]} ${label}`
+      }
 
       const upBtn = this.el.heroSkillBar.querySelector<HTMLButtonElement>(
         `.hero-skill-up[data-upgrade="${skill}"]`,
@@ -1550,7 +2001,9 @@ export class GameApp {
     const rBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="r"]')
     rBtn?.classList.toggle('is-aiming', this.state.heroAimingR || !!this.state.heroBeachR)
     const wSkillBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="w"]')
-    wSkillBtn?.classList.toggle('is-aiming', this.state.heroAimingW)
+    wSkillBtn?.classList.toggle('is-aiming', this.state.heroAimingW || !!this.state.heroBeachW)
+    const qSkillBtn = this.el.heroSkillBar.querySelector('.hero-skill[data-skill="q"]')
+    qSkillBtn?.classList.toggle('is-aiming', this.state.heroAimingQ || !!this.state.heroBeachQ)
   }
 
   private createCrystalView() {
@@ -1631,7 +2084,7 @@ export class GameApp {
     const c = this.state.crystal
     const defending = this.state.phase === 'baseDefense'
     const heroCombat =
-      this.state.playMode === 'hero' &&
+      this.isLaneMode() &&
       (this.state.phase === 'combat' || this.state.phase === 'victory' || this.state.phase === 'defeat')
 
     // 军团水晶防守区 / 英雄双水晶
@@ -1652,12 +2105,12 @@ export class GameApp {
       const hintEl = this.crystalHpFill.closest('.unit-label')?.querySelector('.crystal-shop-hint')
       hintEl?.classList.toggle(
         'hidden',
-        !(this.state.playMode === 'hero' && showPlayer && this.state.phase !== 'defeat'),
+        !(this.isLaneMode() && showPlayer && this.state.phase !== 'defeat'),
       )
     }
 
     if (this.crystalZoneGroup) {
-      this.crystalZoneGroup.visible = defending && c.hp > 0 && this.state.playMode !== 'hero'
+      this.crystalZoneGroup.visible = defending && c.hp > 0 && !this.isLaneMode()
     }
 
     if (this.enemyCrystalRoot && this.enemyCrystalHpFill) {
@@ -1678,7 +2131,7 @@ export class GameApp {
 
   /** 军团/英雄模式禁用右键拖拽摄像机；枪手模式保留右键平移 */
   private syncOrbitMouseButtons() {
-    if (this.state.playMode === 'legion' || this.state.playMode === 'hero') {
+    if (this.state.playMode === 'legion' || this.isLaneMode()) {
       this.controls.mouseButtons.RIGHT = -1 as unknown as THREE.MOUSE
     } else {
       this.controls.mouseButtons.RIGHT = THREE.MOUSE.PAN
@@ -2089,7 +2542,7 @@ export class GameApp {
 
   private isHeroBuffShopOpenable() {
     return (
-      this.state.playMode === 'hero' &&
+      this.isLaneMode() &&
       this.state.heroUid != null &&
       (this.state.phase === 'combat' || this.state.phase === 'victory')
     )
@@ -2100,7 +2553,7 @@ export class GameApp {
   }
 
   private openShop() {
-    if (this.state.playMode === 'hero') return
+    if (this.isLaneMode()) return
     if (this.state.phase !== 'shop') return
     this.fps.uiBlocking = true
     if (this.fpsMode && this.state.fpsBuilding) this.fps.unlockPointer()
@@ -2121,12 +2574,20 @@ export class GameApp {
     this.renderHeroBuffPanel()
     this.el.heroBuffModal.classList.remove('hidden')
     this.el.heroBuffModal.setAttribute('aria-hidden', 'false')
+    if (this.tpsMode) {
+      this.tps.uiBlocking = true
+      this.tps.unlockPointer()
+    }
     sound.play('drop')
   }
 
   private closeHeroBuffPanel() {
     this.el.heroBuffModal.classList.add('hidden')
     this.el.heroBuffModal.setAttribute('aria-hidden', 'true')
+    if (this.tpsMode) {
+      this.tps.uiBlocking = false
+      void this.renderer.domElement.requestPointerLock()
+    }
   }
 
   private toggleHeroBuffPanel() {
@@ -2154,7 +2615,7 @@ export class GameApp {
   }
 
   private setShopCategory(cat: 'heroes' | 'turrets') {
-    if (this.state.playMode === 'hero') return
+    if (this.isLaneMode()) return
     if (this.shopCategory === cat) return
     this.shopCategory = cat
     this.selectedShopDefId = null
@@ -2519,15 +2980,16 @@ export class GameApp {
         this.closeHeroBuffPanel()
         return
       }
-      if (this.state.playMode === 'hero' && (this.state.heroAimingR || this.state.heroAimingW)) {
+      if (this.isLaneMode() && (this.state.heroAimingR || this.state.heroAimingW || this.state.heroAimingQ)) {
         this.state.cancelHeroRAim()
         this.state.cancelHeroWAim()
+        this.state.cancelHeroQAim()
         this.syncHeroAimRing()
         this.refreshHeroSkillBar()
         this.syncHeroAttackPendingUi()
         return
       }
-      if (this.state.playMode === 'hero' && this.state.heroAttackPending) {
+      if (this.isLaneMode() && this.state.heroAttackPending) {
         this.state.cancelHeroAttackPending()
         this.syncHeroAttackPendingUi()
         return
@@ -2547,10 +3009,12 @@ export class GameApp {
       this.updateBackpackBadge()
       return
     }
-    if (this.state.playMode === 'hero' && this.state.phase === 'combat') {
+    if (this.isMobaMode() && this.state.phase === 'combat') {
       if (e.code === 'KeyS') {
         e.preventDefault()
-        this.state.heroCancelAll()
+        const events = this.state.heroCancelAll()
+        if (events.length) this.handleCombatEvents(events)
+        if (this.state.message) this.showToast(this.state.message)
         this.syncHeroAimRing()
         this.refreshHeroSkillBar()
         this.syncHeroAttackPendingUi()
@@ -2740,14 +3204,8 @@ export class GameApp {
     this.el.fpsBuildBar.classList.add('hidden')
     this.el.actionBar.classList.remove('hidden')
     if (was) {
-      this.camera.position.copy(CAM_DEFAULT_POS)
-      this.camera.up.copy(CAM_DEFAULT_UP)
-      this.controls.target.copy(this.savedOrbitTarget.lengthSq() ? this.savedOrbitTarget : CAM_DEFAULT_LOOK)
-      this.controls.enabled = true
-      this.controls.enableRotate = true
-      this.controls.enablePan = true
-      this.controls.enableZoom = true
-      this.controls.update()
+      // 退出第一人称后必须立刻回到俯视默认位（含打断未完成的镜头 tween）
+      this.snapOrbitCameraDefault()
     }
     this.updatePossessButton()
     this.refreshHudOnly()
@@ -3147,7 +3605,13 @@ export class GameApp {
 
   private onContextMenu(e: MouseEvent) {
     e.preventDefault()
-    if (this.state.playMode === 'hero' && this.state.phase === 'combat' && !this.isCombatIntroHolding()) {
+    if (this.isMobaMode() && this.state.phase === 'combat' && !this.isCombatIntroHolding()) {
+      if (this.state.heroBeachQ || this.state.heroBeachR || this.state.heroBeachW) {
+        this.showToast(
+          this.state.heroBeachQ ? '抬砸进行中' : this.state.heroBeachR ? '钻冲进行中' : '黑洞引导中',
+        )
+        return
+      }
       this.setPointerFromEvent(e as PointerEvent)
       const gp = this.groundPointFromPointer()
       if (!gp) return
@@ -3348,16 +3812,24 @@ export class GameApp {
 
   private onPointerDown(e: PointerEvent) {
     if (this.fpsMode) return
+    if (this.tpsMode && document.pointerLockElement === this.renderer.domElement) return
     if (e.button === 2) return
     if (e.button !== 0) return
     this.hideCtxMenu()
     this.setPointerFromEvent(e)
 
     if (
-      this.state.playMode === 'hero' &&
+      this.isLaneMode() &&
       (this.state.phase === 'combat' || this.state.phase === 'victory') &&
       !this.isCombatIntroHolding()
     ) {
+      // 动作模式未锁鼠：仅允许点水晶开增益
+      if (this.tpsMode) {
+        if (this.tryOpenHeroBuffFromCrystalClick()) return
+        return
+      }
+
+      // —— 以下仅 MOBA 英雄模式 ——
       // A 键待命：左键点敌人锁定；点地则索敌最近目标
       if (this.state.phase === 'combat' && this.state.heroAttackPending) {
         const gp = this.groundPointFromPointer()
@@ -3393,6 +3865,23 @@ export class GameApp {
           this.state.cancelHeroAttackPending()
         }
         this.syncHeroAttackPendingUi()
+        return
+      }
+
+      if (this.state.phase === 'combat' && this.state.heroAimingQ) {
+        const gp = this.groundPointFromPointer()
+        if (gp) {
+          const events = this.state.confirmBeachQ(gp.x, gp.y)
+          if (events.length) {
+            this.handleCombatEvents(events)
+            this.syncHeroAimRing()
+            sound.play('drop')
+            this.refreshHeroSkillBar()
+          } else {
+            this.syncHeroAimRing()
+            if (this.state.message) this.showToast(this.state.message)
+          }
+        }
         return
       }
 
@@ -3461,8 +3950,8 @@ export class GameApp {
   private onPointerMove(e: PointerEvent) {
     this.setPointerFromEvent(e)
     if (
-      this.state.playMode === 'hero' &&
-      (this.state.heroAimingR || this.state.heroAimingW)
+      this.isLaneMode() &&
+      (this.state.heroAimingR || this.state.heroAimingW || this.state.heroAimingQ)
     ) {
       this.syncHeroAimRing()
     }
@@ -3526,13 +4015,13 @@ export class GameApp {
           : '枪兵'
         : this.state.playMode === 'legion'
           ? '军团'
-          : this.state.playMode === 'hero'
+          : this.isLaneMode()
             ? '英雄'
             : '—'
     this.el.mode.textContent = modeLabel
-    if (this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null) {
+    if (this.isLaneMode() && this.state.heroIntermissionLeft != null) {
       this.el.phase.textContent = '下一波'
-    } else if (this.state.playMode === 'hero' && this.state.heroReviveLeft != null) {
+    } else if (this.isLaneMode() && this.state.heroReviveLeft != null) {
       this.el.phase.textContent = '复活中'
     } else {
       this.el.phase.textContent = phaseMap[this.state.phase] ?? this.state.phase
@@ -3541,15 +4030,15 @@ export class GameApp {
     const reviveCd =
       this.state.heroReviveLeft != null ? Math.max(1, Math.ceil(this.state.heroReviveLeft)) : null
     const cd =
-      this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null
+      this.isLaneMode() && this.state.heroIntermissionLeft != null
         ? Math.max(1, Math.ceil(this.state.heroIntermissionLeft))
         : reviveCd != null
           ? reviveCd
           : this.state.prepCountdownDisplay
     if (
       (this.state.phase === 'shop' && cd != null) ||
-      (this.state.playMode === 'hero' && this.state.heroIntermissionLeft != null) ||
-      (this.state.playMode === 'hero' && reviveCd != null)
+      (this.isLaneMode() && this.state.heroIntermissionLeft != null) ||
+      (this.isLaneMode() && reviveCd != null)
     ) {
       this.el.countdown.textContent =
         reviveCd != null ? `复活 ${cd}s` : `${cd}s`
@@ -3561,7 +4050,7 @@ export class GameApp {
 
     const hp = Math.ceil(c.hp)
     const ratio = c.maxHp > 0 ? Math.max(0, Math.min(1, c.hp / c.maxHp)) : 0
-    if (this.state.playMode === 'hero') {
+    if (this.isLaneMode()) {
       const ec = this.state.enemyCrystal
       const eHp = ec ? Math.ceil(Math.max(0, ec.hp)) : 0
       const eMax = ec?.maxHp ?? HERO_ARENA.enemyCrystalHp
@@ -3626,7 +4115,7 @@ export class GameApp {
     this.syncPlacementGridVisibility()
 
     // 英雄模式：立刻收起放置格，不做兵种建造淡出
-    if (this.state.playMode === 'hero' && this.placementLayer) {
+    if (this.isLaneMode() && this.placementLayer) {
       this.placementFade = 0
       this.placementFadeTarget = 0
       applyPlacementLayerFade(this.placementLayer, 0)
@@ -3637,7 +4126,7 @@ export class GameApp {
       this.combatIntroHold = false
       this.combatIntroLeft = 0
       this.hideCombatIntro()
-      if (this.placementLayer && this.state.playMode !== 'hero') {
+      if (this.placementLayer && !this.isLaneMode()) {
         this.placementFade = 0
         this.placementFadeTarget = 0
         applyPlacementLayerFade(this.placementLayer, 0)
@@ -3715,7 +4204,7 @@ export class GameApp {
   /** 战斗中隐藏放置方格，仅保留地面；准备/结算时恢复（带动画目标） */
   private syncPlacementGridVisibility() {
     if (!this.placementLayer) return
-    if (this.state.playMode === 'hero') {
+    if (this.isLaneMode()) {
       // 英雄无建造：放置格始终隐藏，不做淡入淡出
       this.placementFade = 0
       this.placementFadeTarget = 0
@@ -3735,7 +4224,7 @@ export class GameApp {
 
   private tickPlacementLayerFade(dt: number) {
     if (!this.placementLayer) return
-    if (this.state.playMode === 'hero') {
+    if (this.isLaneMode()) {
       if (this.placementFade !== 0) {
         this.placementFade = 0
         this.placementFadeTarget = 0
@@ -3767,7 +4256,7 @@ export class GameApp {
     const legionPrep = prep && this.state.playMode === 'legion'
     const gunnerPrep = prep && this.state.playMode === 'gunner'
     const heroPick =
-      prep && this.state.playMode === 'hero' && this.state.heroUid == null
+      prep && this.isLaneMode() && this.state.heroUid == null
     const gunnerBuilding = gunnerPrep && this.state.fpsBuilding && this.fpsMode
     const showPrepChrome = legionPrep || gunnerPrep
 
@@ -3790,7 +4279,7 @@ export class GameApp {
     }
 
     if (heroPick) this.openHeroPick()
-    else if (!prep || this.state.playMode !== 'hero') this.closeHeroPick()
+    else if (!prep || !this.isLaneMode()) this.closeHeroPick()
 
     if (end) this.showEndScreen()
     else this.hideEndScreen()
@@ -3815,11 +4304,11 @@ export class GameApp {
       !atMenu &&
       !end &&
       !heroPick &&
-      this.state.playMode !== 'hero' &&
+      !this.isLaneMode() &&
       !(this.fpsMode && !this.state.fpsBuilding)
     document.getElementById('action-bar')!.style.display = showActionBar ? '' : 'none'
 
-    if (this.state.playMode === 'hero') {
+    if (this.isLaneMode()) {
       this.selectedLoadoutId = null
       this.setDeployCamera(false)
       if (atMenu || this.state.phase === 'defeat' || heroPick) {
@@ -3837,7 +4326,7 @@ export class GameApp {
     }
     this.updateBackpackBadge()
     this.renderLoadoutBar()
-    if (gunnerPrep || this.state.playMode === 'hero') {
+    if (gunnerPrep || this.isLaneMode()) {
       this.el.loadoutBar.classList.add('hidden')
     }
     this.syncGunnerPrepChrome()
@@ -4354,7 +4843,7 @@ export class GameApp {
       }
       syncUnitView(view, unit, time, dt)
       const locked =
-        this.state.playMode === 'hero' && this.state.heroAttackUid === unit.uid && unit.hp > 0
+        this.isLaneMode() && this.state.heroAttackUid === unit.uid && unit.hp > 0
       setUnitLockVisual(view, locked, time, !!unit.enraged)
       // 化身中隐藏棋盘模型（死亡演出除外）
       if (this.fpsMode && unit.uid === this.state.possessedUid && !view.dying) {
@@ -4424,6 +4913,7 @@ export class GameApp {
           ev.toX,
           ev.toY,
         )
+        if (ev.floatText) this.dmgFloat.spawnFromEvent(ev)
         if (ev.skillId === 'enrage' || ev.skillId === 'leap') {
           this.triggerAttackAnimNear(ev.x, ev.y)
         }
@@ -4444,15 +4934,40 @@ export class GameApp {
           // 商人施法：短 Interact
           this.playHeroInteractAnim()
         }
-        if (ev.skillId === 'hero_beach_w' || ev.skillId === 'hero_beach_q') {
+        if (ev.skillId === 'hero_beach_w_start') {
           this.playHeroInteractAnim()
+          this.triggerCamShake(0.14, 0.18)
+          sound.play('drop')
+        }
+        if (ev.skillId === 'hero_beach_w_end') {
+          this.clearBeachBlackHole()
+          this.triggerCamShake(0.1, 0.14)
+          sound.play('drop')
+        }
+        if (ev.skillId === 'hero_beach_q_start') {
+          this.playHeroInteractAnim()
+          this.triggerCamShake(0.12, 0.16)
+          sound.play('drop')
+        }
+        if (ev.skillId === 'hero_beach_q_lift') {
+          this.triggerCamShake(0.08, 0.12)
+        }
+        if (ev.skillId === 'hero_beach_q_slam') {
+          this.triggerCamShake(0.26, 0.18)
+          this.hitStopLeft = Math.max(this.hitStopLeft, 0.045)
+          sound.play('hit')
         }
         if (ev.skillId === 'hero_beach_r_start') {
           this.playHeroInteractAnim()
+          this.beachRCamBlend = Math.max(this.beachRCamBlend, 0.55)
+          // 透视冲击：先略拉宽 FOV 再收入特写
+          this.camera.fov = Math.max(this.camera.fov, 52)
+          this.camera.updateProjectionMatrix()
           this.triggerCamShake(0.22, 0.28)
           sound.play('fight')
         }
         if (ev.skillId === 'hero_beach_r_vanish') {
+          this.beachRCamBlend = Math.max(this.beachRCamBlend, 0.68)
           this.triggerCamShake(0.1, 0.12)
           sound.play('drop')
         }
@@ -4621,11 +5136,77 @@ export class GameApp {
     this.beachDrillSpinAcc = 0
   }
 
+  private clearBeachQLinks() {
+    for (const line of this.beachQLinkMeshes) {
+      line.removeFromParent()
+      line.geometry.dispose()
+      const m = line.material
+      if (Array.isArray(m)) m.forEach((x) => x.dispose())
+      else m.dispose()
+    }
+    this.beachQLinkMeshes = []
+  }
+
+  private ensureBeachQLinks(count: number) {
+    while (this.beachQLinkMeshes.length < count) {
+      const geo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 1, 0),
+      ])
+      const mat = new THREE.LineBasicMaterial({
+        color: BEACH_SKILLS.color,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+      const line = new THREE.Line(geo, mat)
+      line.renderOrder = 20
+      this.scene.add(line)
+      this.beachQLinkMeshes.push(line)
+    }
+    for (let i = 0; i < this.beachQLinkMeshes.length; i++) {
+      const line = this.beachQLinkMeshes[i]!
+      line.visible = i < count
+      if (i < count && line.parent !== this.scene) this.scene.add(line)
+    }
+  }
+
+  /** 抬砸期间：英雄胸口 → 目标（含举起高度）连线 */
+  private syncBeachQLinks() {
+    const st = this.state.heroBeachQ
+    const hero = this.state.heroUnit
+    if (!st || !hero || !this.isLaneMode()) {
+      this.clearBeachQLinks()
+      return
+    }
+    const active = st.victims.filter((v) => !v.slammed)
+    this.ensureBeachQLinks(active.length)
+    const fromY = 1.05 * (hero.visualScale ?? 1)
+    for (let i = 0; i < active.length; i++) {
+      const v = active[i]!
+      const foe = this.state.enemyUnits.find((e) => e.uid === v.uid && e.hp > 0)
+      const line = this.beachQLinkMeshes[i]!
+      if (!foe) {
+        line.visible = false
+        continue
+      }
+      const toY = (foe.visualY ?? 0) + 0.85
+      const pos = line.geometry.attributes.position as THREE.BufferAttribute
+      pos.setXYZ(0, hero.x, fromY, hero.y)
+      pos.setXYZ(1, foe.x, toY, foe.y)
+      pos.needsUpdate = true
+      line.geometry.computeBoundingSphere()
+      const mat = line.material as THREE.LineBasicMaterial
+      mat.opacity = st.phase === 'slam' ? 0.45 : 0.95
+    }
+  }
+
   /** 标记圆锥跟随敌人；命中后刺入收束（英雄隐身，无光束） */
   private syncBeachDrill(dt: number) {
     const st = this.state.heroBeachR
     const hero = this.state.heroUnit
-    if (!st || !hero || this.state.playMode !== 'hero') {
+    if (!st || !hero || !this.isLaneMode()) {
       this.clearBeachDrill()
       return
     }
@@ -4794,13 +5375,33 @@ export class GameApp {
       }
     }
 
+    // 动作模式 TPS
+    if (this.tpsMode && this.state.phase === 'combat' && !holdingIntro) {
+      const tpsEvents = this.tps.update(dt)
+      if (tpsEvents.length) {
+        this.handleCombatEvents(tpsEvents)
+        this.refreshHeroSkillBar()
+        this.syncHeroAimRing()
+      }
+      this.syncTpsHud(true)
+      const hero = this.state.heroUnit
+      if (!hero || hero.hp <= 0) {
+        this.state.setHeroMoveDir(0, 0)
+      }
+    } else if (this.tpsMode && this.state.heroUnit) {
+      this.tps.updateLookOnly()
+      this.syncTpsHud(true)
+    } else if (this.tpsMode) {
+      this.syncTpsHud(false)
+    }
+
     if (this.state.phase === 'combat' || this.state.phase === 'baseDefense') {
       if (holdingIntro && this.state.phase === 'combat') {
         this.syncUnits(t, dt)
       } else {
         // 英雄波间：倒计时刷怪，期间仍 tick 战斗（可移动/技能）
         if (
-          this.state.playMode === 'hero' &&
+          this.isLaneMode() &&
           this.state.phase === 'combat' &&
           this.state.heroIntermissionLeft != null
         ) {
@@ -4833,7 +5434,7 @@ export class GameApp {
             this.state.fpsBuilding &&
             phaseNow === 'shop'
           const heroWaveGap =
-            this.state.playMode === 'hero' &&
+            this.isLaneMode() &&
             phaseNow === 'combat' &&
             this.state.heroIntermissionLeft != null
           if (phaseNow === 'shop' || phaseNow === 'victory') {
@@ -4852,14 +5453,15 @@ export class GameApp {
             this.showToast(this.state.message)
           } else if (heroWaveGap) {
             // 波间不停操作：只提示，不切阶段/不关技能栏
-            if (this.state.playMode === 'hero') this.clearHeroFx()
+            if (this.isLaneMode()) this.clearHeroFx()
             sound.play('win')
             this.refreshHudOnly()
             this.refreshHeroSkillBar()
             this.showToast(this.state.message)
           } else {
             if (this.fpsMode) this.leaveFps('phase')
-            if (this.state.playMode === 'hero') this.clearHeroFx()
+            if (this.tpsMode) this.leaveTps()
+            if (this.isLaneMode()) this.clearHeroFx()
             sound.play(phaseNow === 'defeat' ? 'lose' : 'win')
             this.setCrystalCamera(false)
             this.refreshUi()
@@ -4907,14 +5509,18 @@ export class GameApp {
       }
     }
     this.syncHeroZoneVisuals(t)
+    this.syncBeachBlackHole(t)
     this.syncBeachDrill(fxDt)
-    if (this.state.playMode === 'hero') {
+    this.syncBeachQLinks()
+    if (this.isLaneMode()) {
       this.syncHeroAimRing()
       this.syncHeroLockOn(t, dt)
       if (this.state.phase === 'combat') this.refreshHeroSkillBar()
     } else {
       this.hideHeroLockOn()
       this.clearBeachDrill()
+      this.clearBeachQLinks()
+      this.clearBeachBlackHole()
     }
 
     this.tickWaveEndFlow(dt)
@@ -4931,7 +5537,9 @@ export class GameApp {
 
     if (this.fpsMode) {
       // FPS 相机由 FpsController 每帧设置，跳过轨道控制
-    } else if (this.heroFollow && this.state.playMode === 'hero' && this.state.heroUnit) {
+    } else if (this.tpsMode) {
+      // TPS 相机由 TpsController 每帧设置
+    } else if (this.heroFollow && this.isMobaMode() && this.state.heroUnit) {
       this.controls.enabled = false
       this.updateHeroFollowCamera()
     } else if (this.cameraAnimating) {

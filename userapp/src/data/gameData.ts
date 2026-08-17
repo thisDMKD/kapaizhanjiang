@@ -309,14 +309,14 @@ export const HERO_CARDS: UnitDef[] = [
   {
     id: 'beach_character',
     name: '海滩旅人',
-    role: 'mage',
+    role: 'melee',
     shape: 'diamond',
     color: 0x38bdf8,
     cost: 0,
     maxHp: 95,
     atk: 32,
     attackInterval: 1.0,
-    range: 3.2,
+    range: 1.35,
     moveSpeed: 2.7,
     radius: 0.36,
     height: 1.05,
@@ -893,23 +893,37 @@ export const BEACH_SKILLS = {
   rUnlockWave: 10,
   q: {
     key: 'KeyQ',
-    label: '火球',
+    label: '抬砸',
     maxLevel: 4,
     damage: [35, 42, 50, 58] as const,
+    /** 砸地溅射伤害 */
+    splashDamage: [18, 22, 26, 30] as const,
+    splashRadius: 1.8,
     castRange: 9,
+    /** 瞄准环锁定半径 */
+    lockRadius: 2.8,
+    maxTargets: 2,
+    liftHeight: 2.8,
+    /** 连线起手 */
+    linkSec: 0.12,
+    liftSec: 0.4,
+    holdSec: 0.15,
+    slamSec: 0.14,
     cooldown: [6, 5.5, 5, 4.5] as const,
   },
   w: {
     key: 'KeyW',
-    label: '引力场',
+    label: '黑洞',
     maxLevel: 4,
-    radius: 3.5,
-    duration: 0.8,
+    radius: 3.8,
+    /** 最长引导时间 */
+    maxChannel: [2.6, 2.9, 3.2, 3.5] as const,
     /** 朝圆心吸引速度 */
-    pullSpeed: 5.5,
-    impactDamage: [18, 22, 26, 30] as const,
-    tickDamage: [6, 8, 10, 12] as const,
-    tickInterval: 0.2,
+    pullSpeed: 5.8,
+    tickDamage: [5, 7, 9, 11] as const,
+    tickInterval: 0.25,
+    /** 场内敌人动画速率 */
+    animSlowMul: 0.2,
     castRange: 8,
     cooldown: [10, 9, 8, 7] as const,
   },
@@ -926,7 +940,7 @@ export const BEACH_SKILLS = {
     key: 'KeyR',
     label: '钻冲',
     maxLevel: 3,
-    /** 点选施法距离（同引力场逻辑） */
+    /** 点选施法距离（同黑洞逻辑） */
     castRange: 9,
     /** 最小落点距离 */
     minCastRange: 1.4,
@@ -938,11 +952,12 @@ export const BEACH_SKILLS = {
     jumpHeight: 1.85,
     /** 隐身飞向下一目标 */
     travelSec: 0.2,
-    /** 圆锥刺入 + 结算伤害 */
+    /** 圆锥刺入 + 结算必杀 */
     strikeSec: 0.26,
     /** 结束后隐身回退到释放点再现身 */
     returnSec: 0.32,
-    damage: [40, 55, 70] as const,
+    /** 命中即斩杀（伤害 = 当前生命 + 护盾） */
+    execute: true as const,
     cooldown: 16,
   },
 } as const
@@ -1025,6 +1040,37 @@ export function heroAtkSpeedMul(level: number): number {
   const i = Math.min(level, table.length) - 1
   return table[i] ?? 1
 }
+
+/** 第三人称动作模式（推塔 + TPS） */
+export const ACTION = {
+  /** 相机相对英雄的本地偏移（X 右肩、Y 上、Z 后；再按 yaw 旋转） */
+  camOffset: { x: 1.15, y: 2.15, z: 4.2 },
+  lookHeight: 1.15,
+  /** 注视点相对英雄沿镜头水平前向的距离 */
+  lookAhead: 1.2,
+  fov: 58,
+  lookSens: 0.0022,
+  /** true：鼠标上移低头 / 下移抬头（相对默认 FPS 手感反转） */
+  invertY: true,
+  pitchMin: -0.55,
+  pitchMax: 0.42,
+  /** 普攻朝向锥半角（度）与搜索半径 */
+  attackConeDeg: 55,
+  attackRange: 8,
+  /** 准星软锁定：相对镜头前向的最大偏角（度） */
+  softTargetConeDeg: 12,
+  /** 准星软锁定最大距离 */
+  softTargetRange: 14,
+  /** Tab 切目标：前方半球搜索半径 */
+  tabTargetRange: 22,
+  /** 点地技能默认落点距离（无地面交点时） */
+  defaultCastDist: 6,
+  /** 跳跃初速度 / 重力（与枪兵手感接近） */
+  jumpSpeed: 5.8,
+  gravity: 18,
+  /** 挥击前/后摇期间走砍移速倍率（仅动作模式） */
+  attackMoveSpeedMul: 0.82,
+} as const
 
 /** FPS 化身（枪兵） */
 export const FPS = {

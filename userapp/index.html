@@ -263,6 +263,11 @@
               <strong>英雄模式</strong>
               <small>横向推塔：打掉敌水晶或清完波次；阵亡 10 秒复活</small>
             </button>
+            <button type="button" class="home-mode-card" id="btn-mode-action" data-mode="action">
+              <span class="home-mode-tag">动作操作</span>
+              <strong>动作模式</strong>
+              <small>同一推塔战场：WASD + 第三人称视角亲自冲锋</small>
+            </button>
           </div>
           <div class="home-gfx-row">
             <label class="home-gfx-label" for="gfx-quality">画质</label>
@@ -285,6 +290,16 @@
           <p class="hero-pick-sub">当前仅宇航员可出战</p>
           <div id="hero-pick-list" class="hero-pick-list"></div>
           <button type="button" id="btn-hero-pick-back" class="hero-pick-back">返回首页</button>
+        </div>
+      </div>
+
+      <!-- 动作模式 HUD：准星 + 目标框 -->
+      <div id="tps-hud" class="tps-hud hidden" aria-hidden="true">
+        <div class="tps-crosshair" aria-hidden="true"></div>
+        <div id="tps-target-frame" class="tps-target-frame hidden" aria-hidden="true">
+          <div id="tps-target-name" class="tps-target-name">目标</div>
+          <div class="tps-target-hp-bar"><div id="tps-target-hp-fill" class="tps-target-hp-fill"></div></div>
+          <div id="tps-target-hp-text" class="tps-target-hp-text"></div>
         </div>
       </div>
 
@@ -349,10 +364,11 @@
               </ol>
             </section>
             <section class="howto-sec">
-              <h3>三种玩法有什么不同</h3>
+              <h3>四种玩法有什么不同</h3>
               <p><b>军团模式</b>：你从高处看整片战场，摆好兵后开战，士兵会自己走路、自己打架，你主要管买什么、放哪里。</p>
               <p><b>枪兵模式</b>：你变成一名枪兵走进战场。先用视角把兵放好，开战时自己开枪打怪。阵亡后本视角结束；清完一波会回到整备，继续准备下一波。</p>
               <p><b>英雄模式</b>：横向长条战场，西侧我方水晶、东侧敌方水晶。出生在我方水晶旁，敌人从敌水晶前方刷新。推倒敌方水晶或清完全部波次即胜；我方水晶碎即败。英雄阵亡后约 10 秒在水晶旁复活。右键移动/攻击，A+左键锁定；Q/W/E/R 技能。<b>点击己方水晶</b>可打开增益面板购买攻击/生命/攻速强化。</p>
+              <p><b>动作模式</b>：同一推塔战场，改为第三人称。WASD 移动、空格跳跃、鼠标视角；左键对准星目标后自动普攻，Tab 切目标，Esc 取消目标；技能用数字键 <b>1 / 2 / 4</b> 朝镜头方向/落点瞬发（对应 Q/W/R 槽，3 为被动）。<b>点击己方水晶</b>同样可买增益。</p>
             </section>
             <section class="howto-sec">
               <h3>战场上要注意</h3>
