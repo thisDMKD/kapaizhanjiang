@@ -9,7 +9,7 @@ import type { CombatEvent, GameState } from '../core/GameState'
  * - Tab：循环切换目标
  * - Esc：有目标则取消目标；否则取消技能并解锁鼠标
  * - X：取消技能 / 停手
- * - 1 / 2 / 4：技能瞬发；空格跳跃
+ * - 1 / 2 / 4：技能瞬发；空格跳跃；滚轮缩放视角
  */
 export class TpsController {
   private camera: THREE.PerspectiveCamera
@@ -22,6 +22,8 @@ export class TpsController {
 
   private yaw = 0
   private pitch = 0
+  /** 相对默认机位的距离倍率（滚轮缩放） */
+  private zoom = 1
   private keys = new Set<string>()
   private locked = false
   private savedFov = 45
@@ -113,6 +115,16 @@ export class TpsController {
     this.pitch = Math.max(ACTION.pitchMin, Math.min(ACTION.pitchMax, this.pitch))
   }
 
+  private onWheel = (e: WheelEvent) => {
+    if (!this.active || this.uiBlocking) return
+    e.preventDefault()
+    const dir = e.deltaY > 0 ? 1 : e.deltaY < 0 ? -1 : 0
+    if (dir === 0) return
+    // 滚轮向下拉远，向上拉近
+    const next = this.zoom * (1 + dir * ACTION.zoomStep)
+    this.zoom = Math.max(ACTION.zoomMin, Math.min(ACTION.zoomMax, next))
+  }
+
   private onLockChange = () => {
     this.locked = document.pointerLockElement === this.dom
   }
@@ -132,6 +144,7 @@ export class TpsController {
     window.addEventListener('keyup', this.onKeyUp)
     this.dom.addEventListener('mousedown', this.onMouseDown)
     this.dom.addEventListener('mousemove', this.onMouseMove)
+    this.dom.addEventListener('wheel', this.onWheel, { passive: false })
     document.addEventListener('pointerlockchange', this.onLockChange)
     this.dom.addEventListener('contextmenu', this.onContextMenu)
   }
@@ -141,6 +154,7 @@ export class TpsController {
     window.removeEventListener('keyup', this.onKeyUp)
     this.dom.removeEventListener('mousedown', this.onMouseDown)
     this.dom.removeEventListener('mousemove', this.onMouseMove)
+    this.dom.removeEventListener('wheel', this.onWheel)
     document.removeEventListener('pointerlockchange', this.onLockChange)
     this.dom.removeEventListener('contextmenu', this.onContextMenu)
   }
@@ -157,6 +171,7 @@ export class TpsController {
     this.active = true
     this.yaw = Math.PI / 2
     this.pitch = -0.18
+    this.zoom = 1
     this.keys.clear()
     this.selectQueued = false
     this.tabQueued = false
@@ -401,7 +416,14 @@ export class TpsController {
       this.camera.fov = ACTION.fov
       this.camera.updateProjectionMatrix()
     }
-    const o = ACTION.camOffset
+    const base = ACTION.camOffset
+    const z = this.zoom
+    // 距离/高度随缩放变化；肩位偏移略收，避免拉近时穿模
+    const o = {
+      x: base.x * (0.55 + 0.45 * z),
+      y: base.y * (0.7 + 0.3 * z),
+      z: base.z * z,
+    }
     const cy = Math.cos(this.yaw)
     const sy = Math.sin(this.yaw)
     // 本地 offset：右 x、上 y、后 z → 世界（x>0 为右肩偏移）
@@ -410,8 +432,8 @@ export class TpsController {
     const lift = this.jumpLift
     this.offset.set(hx + ox, o.y + lift, hz + oz)
     // 微调俯仰：绕右轴抬高/压低相机
-    const pitchLift = Math.sin(this.pitch) * 1.8
-    const pitchBack = (1 - Math.cos(this.pitch)) * 0.6
+    const pitchLift = Math.sin(this.pitch) * 1.8 * z
+    const pitchBack = (1 - Math.cos(this.pitch)) * 0.6 * z
     this.camera.position.set(
       this.offset.x,
       this.offset.y + pitchLift,

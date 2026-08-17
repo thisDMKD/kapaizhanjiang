@@ -1050,6 +1050,11 @@ export const ACTION = {
   lookAhead: 1.2,
   fov: 58,
   lookSens: 0.0022,
+  /** 滚轮缩放：相对默认机位距离的倍率范围 */
+  zoomMin: 0.55,
+  zoomMax: 1.85,
+  /** 滚轮每格缩放步进（乘算） */
+  zoomStep: 0.12,
   /** true：鼠标上移低头 / 下移抬头（相对默认 FPS 手感反转） */
   invertY: true,
   pitchMin: -0.55,
